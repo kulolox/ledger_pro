@@ -9,7 +9,7 @@
       @update:model-value="$emit('close')"
       @close="$emit('close')"
     >
-      <view class="editor">
+      <view class="editor" :class="{ 'is-remark-editing': isRemarkFocused }">
         <view class="sheet-grabber" />
 
         <view class="editor-header">
@@ -33,32 +33,42 @@
           </view>
         </view>
 
-        <view class="category-area">
+        <view class="category-area" @click="finishRemarkEdit">
           <CategorySlider
             v-model="selectedCategory"
             :categories="currentCategories"
           />
         </view>
 
-        <view class="amount-area">
+        <view class="amount-area" @click="finishRemarkEdit">
           <text class="amount-number">{{ rawInput || "0" }}</text>
         </view>
 
-        <view class="meta-row">
-          <view class="meta-btn" @click="showDatePicker = true">
+        <view class="meta-row" :class="{ 'is-remark-editing': isRemarkFocused }">
+          <view class="meta-btn" @click="openDatePicker">
             <wd-icon name="calendar" size="28rpx" color="var(--color-primary)" />
             <text class="meta-text">{{ transDate }}</text>
           </view>
-          <view class="remark-trigger" @click="openRemarkModal">
-            <text
-              class="remark-trigger-text"
-              :class="{ 'is-placeholder': !remark }"
-            >
-              {{ remark || "添加备注..." }}
-            </text>
+          <view class="remark-field" :class="{ 'is-focused': isRemarkFocused }">
+            <input
+              v-model="remark"
+              class="remark-native-input"
+              type="text"
+              :maxlength="REMARK_MAX_LENGTH"
+              :adjust-position="false"
+              :hold-keyboard="false"
+              confirm-type="done"
+              placeholder="添加备注..."
+              placeholder-class="remark-native-placeholder"
+              @focus="onRemarkFocus"
+              @blur="onRemarkBlur"
+              @confirm="finishRemarkEdit"
+            />
             <view
               v-if="remark"
               class="remark-clear-btn"
+              @touchstart.prevent
+              @mousedown.prevent
               @click.stop="clearRemark"
             >
               <wd-icon
@@ -68,70 +78,29 @@
               />
             </view>
           </view>
-        </view>
-
-        <NumberKeyboard @keyPress="onKeyPress" @keyLongPress="onKeyLongPress" />
-      </view>
-    </wd-popup>
-
-    <!-- 顶部悬浮备注输入浮层：位于屏幕上方安全区 + adjust-position=false，避免真机软键盘把整个页面顶起 -->
-    <view
-      v-if="showRemarkModal"
-      class="remark-overlay"
-      @click="confirmRemark"
-      @touchmove.stop.prevent
-    >
-      <view class="remark-card" @click.stop>
-        <view class="remark-card-header">
-          <view class="remark-card-title-row">
-            <text class="remark-card-title">添加备注</text>
-            <text v-if="remarkContextText" class="remark-card-context">{{
-              remarkContextText
-            }}</text>
-          </view>
-          <text class="remark-card-count tabular">{{
-            `${remarkDraft.length}/${REMARK_MAX_LENGTH}`
-          }}</text>
-        </view>
-
-        <view class="remark-input-box">
-          <input
-            v-model="remarkDraft"
-            class="remark-native-input"
-            type="text"
-            :maxlength="REMARK_MAX_LENGTH"
-            :focus="remarkInputFocused"
-            :adjust-position="false"
-            :hold-keyboard="false"
-            confirm-type="done"
-            placeholder="写点备注，方便日后查找..."
-            placeholder-class="remark-native-placeholder"
-            @confirm="confirmRemark"
-            @blur="remarkInputFocused = false"
-          />
           <view
-            v-if="remarkDraft"
-            class="remark-draft-clear"
-            @click.stop="remarkDraft = ''"
+            v-if="isRemarkFocused"
+            class="remark-done-btn"
+            @touchstart.prevent
+            @mousedown.prevent
+            @click.stop="finishRemarkEdit"
           >
-            <wd-icon
-              name="close-circle"
-              size="32rpx"
-              color="var(--text-tertiary)"
-            />
-          </view>
-        </view>
-
-        <view class="remark-card-actions">
-          <view class="remark-action-btn cancel-btn" @click="cancelRemark">
-            <text>取消</text>
-          </view>
-          <view class="remark-action-btn confirm-btn" @click="confirmRemark">
             <text>完成</text>
           </view>
         </view>
+
+        <NumberKeyboard
+          v-if="!isRemarkFocused"
+          @keyPress="onKeyPress"
+          @keyLongPress="onKeyLongPress"
+        />
+        <view
+          v-else
+          class="keyboard-spacer"
+          :style="keyboardSpacerStyle"
+        />
       </view>
-    </view>
+    </wd-popup>
 
     <wd-datetime-picker
       v-model="transTimestamp"
@@ -154,7 +123,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch, onBeforeUnmount } from "vue";
+import { ref, computed, watch, onMounted, onBeforeUnmount } from "vue";
 import NumberKeyboard from "@/components/NumberKeyboard.vue";
 import CategorySlider from "@/components/CategorySlider.vue";
 import { useTransactions } from "@/stores/transactionStore";
@@ -162,7 +131,6 @@ import { useCategories } from "@/stores/categoryStore";
 import {
   timestampToDateStr,
   yuanToCents,
-  formatCents,
   MAX_AMOUNT_YUAN,
 } from "@/utils/format";
 import {
@@ -207,10 +175,10 @@ const inputBuffer = ref("");
 const expressionParts = ref<string[]>([]);
 const selectedCategory = ref("");
 const remark = ref("");
-const showRemarkModal = ref(false);
-const remarkDraft = ref("");
-const remarkInputFocused = ref(false);
-let remarkFocusTimer: ReturnType<typeof setTimeout> | null = null;
+const isRemarkFocused = ref(false);
+const kbSpacerPx = ref(0);
+let baseWindowHeight = 0;
+let kbRecalcTimer: ReturnType<typeof setTimeout> | null = null;
 const transTimestamp = ref(Date.now());
 const transDate = computed(() => timestampToDateStr(transTimestamp.value));
 const showDatePicker = ref(false);
@@ -219,21 +187,28 @@ const currentCategories = computed(() =>
   (categories.value[currentType.value] || []).filter((c) => c.visible !== 0),
 );
 
-const remarkContextText = computed(() => {
-  const cat = currentCategories.value.find(
-    (c) => String(c.id) === String(selectedCategory.value),
-  );
-  const amount = evalExpression();
-  const parts: string[] = [];
-  if (cat?.name) parts.push(cat.name);
-  if (amount > 0) parts.push(`¥${formatCents(yuanToCents(amount))}`);
-  return parts.join(" · ");
-});
+const keyboardSpacerStyle = computed(() => ({
+  height: `${kbSpacerPx.value}px`,
+}));
 
-function clearRemarkFocusTimer() {
-  if (remarkFocusTimer !== null) {
-    clearTimeout(remarkFocusTimer);
-    remarkFocusTimer = null;
+function readWindowHeight(): number {
+  if (typeof window !== "undefined" && window.innerHeight > 0) {
+    return window.innerHeight;
+  }
+  try {
+    if (typeof uni !== "undefined" && typeof uni.getSystemInfoSync === "function") {
+      return uni.getSystemInfoSync().windowHeight || 0;
+    }
+  } catch {
+    // ignore
+  }
+  return 0;
+}
+
+function clearKbRecalcTimer() {
+  if (kbRecalcTimer !== null) {
+    clearTimeout(kbRecalcTimer);
+    kbRecalcTimer = null;
   }
 }
 
@@ -247,42 +222,122 @@ function hideSoftKeyboard() {
   }
 }
 
-function openRemarkModal() {
-  clearRemarkFocusTimer();
-  remarkDraft.value = remark.value;
-  remarkInputFocused.value = false;
-  showRemarkModal.value = true;
-  // 等待顶部浮层完成布局后再聚焦，确保真机系统测得输入框位于屏幕上方安全区而非底部
-  remarkFocusTimer = setTimeout(() => {
-    remarkFocusTimer = null;
-    if (showRemarkModal.value) {
-      remarkInputFocused.value = true;
-    }
-  }, 50);
+/**
+ * 计算备注框贴紧系统软键盘所需的额外底部占位：
+ * - 若系统已通过 adjustResize 收缩视口（Android App 默认），bottom: 0 本身已与键盘顶边对齐，额外占位为 0；
+ * - 若系统未收缩视口（iOS / adjust-position=false 场景），自动补足键盘高度，使备注行紧贴键盘上方。
+ */
+function syncKeyboardOffset(rawKbHeight: number) {
+  if (!props.visible || !isRemarkFocused.value || rawKbHeight <= 0) {
+    kbSpacerPx.value = 0;
+    return;
+  }
+  const curH = readWindowHeight();
+  const baseH = Math.max(baseWindowHeight, curH);
+  const viewportShrunk = baseH > 0 && curH > 0 ? Math.max(0, baseH - curH) : 0;
+  if (viewportShrunk >= rawKbHeight * 0.6) {
+    kbSpacerPx.value = 0;
+  } else {
+    kbSpacerPx.value = Math.max(0, Math.round(rawKbHeight - viewportShrunk));
+  }
 }
 
-function closeRemarkModal() {
-  clearRemarkFocusTimer();
-  remarkInputFocused.value = false;
-  showRemarkModal.value = false;
+const handleKeyboardHeightChange = (res: { height: number }) => {
+  const h = Number(res?.height || 0);
+  clearKbRecalcTimer();
+  if (h > 0) {
+    if (!props.visible) return;
+    isRemarkFocused.value = true;
+    syncKeyboardOffset(h);
+    // 部分 Android 机型 onKeyboardHeightChange 早于 WebView resize 触发，延迟复核避免双重上移
+    kbRecalcTimer = setTimeout(() => {
+      kbRecalcTimer = null;
+      syncKeyboardOffset(h);
+    }, 80);
+  } else {
+    kbSpacerPx.value = 0;
+    isRemarkFocused.value = false;
+  }
+};
+
+const handleVisualViewportResize = () => {
+  if (!props.visible || !isRemarkFocused.value) return;
+  if (typeof window === "undefined" || !window.visualViewport) return;
+  const vvHeight = window.visualViewport.height;
+  const layoutHeight = window.innerHeight || baseWindowHeight;
+  const kbHeight = Math.max(0, Math.round(layoutHeight - vvHeight));
+  if (kbHeight > 80) {
+    kbSpacerPx.value = kbHeight;
+  } else if (kbHeight < 40) {
+    kbSpacerPx.value = 0;
+  }
+};
+
+function onRemarkFocus() {
+  if (baseWindowHeight <= 0) {
+    baseWindowHeight = readWindowHeight();
+  }
+  isRemarkFocused.value = true;
+}
+
+function onRemarkBlur() {
+  clearKbRecalcTimer();
+  isRemarkFocused.value = false;
+  kbSpacerPx.value = 0;
+}
+
+function finishRemarkEdit() {
+  if (!isRemarkFocused.value && kbSpacerPx.value === 0) return;
+  clearKbRecalcTimer();
+  isRemarkFocused.value = false;
+  kbSpacerPx.value = 0;
   hideSoftKeyboard();
 }
 
-function cancelRemark() {
-  closeRemarkModal();
-}
-
-function confirmRemark() {
-  remark.value = remarkDraft.value.trim();
-  closeRemarkModal();
+function openDatePicker() {
+  finishRemarkEdit();
+  showDatePicker.value = true;
 }
 
 function clearRemark() {
   remark.value = "";
 }
 
+onMounted(() => {
+  baseWindowHeight = readWindowHeight();
+  try {
+    if (
+      typeof uni !== "undefined" &&
+      typeof uni.onKeyboardHeightChange === "function"
+    ) {
+      uni.onKeyboardHeightChange(handleKeyboardHeightChange);
+    }
+  } catch {
+    // ignore
+  }
+  if (typeof window !== "undefined" && window.visualViewport) {
+    window.visualViewport.addEventListener("resize", handleVisualViewportResize);
+  }
+});
+
 onBeforeUnmount(() => {
-  clearRemarkFocusTimer();
+  clearKbRecalcTimer();
+  try {
+    if (
+      typeof uni !== "undefined" &&
+      typeof uni.offKeyboardHeightChange === "function"
+    ) {
+      uni.offKeyboardHeightChange(handleKeyboardHeightChange);
+    }
+  } catch {
+    // ignore
+  }
+  if (typeof window !== "undefined" && window.visualViewport) {
+    window.visualViewport.removeEventListener(
+      "resize",
+      handleVisualViewportResize,
+    );
+  }
 });
 
 const rawInput = computed(() => {
@@ -407,6 +462,7 @@ const onSelectSaveAction = ({ index }: { index: number }) => {
 };
 
 const onTypeChange = (type: number) => {
+  finishRemarkEdit();
   currentType.value = type;
   const cats = categories.value[type];
   selectedCategory.value = cats.length > 0 ? cats[0].id : "";
@@ -557,10 +613,12 @@ const handleSave = async (keepOpen: boolean) => {
 watch(
   () => props.visible,
   (val) => {
-    clearRemarkFocusTimer();
-    remarkInputFocused.value = false;
-    showRemarkModal.value = false;
+    clearKbRecalcTimer();
+    isRemarkFocused.value = false;
+    kbSpacerPx.value = 0;
     if (val) {
+      const curH = readWindowHeight();
+      if (curH > 0) baseWindowHeight = curH;
       resetInput();
       showDatePicker.value = false;
 
@@ -709,8 +767,13 @@ watch(
 .meta-row {
   display: flex;
   align-items: center;
-  gap: 18rpx;
+  gap: 16rpx;
   padding: 20rpx 32rpx 12rpx;
+  transition: padding-bottom 0.16s var(--spring-default);
+
+  &.is-remark-editing {
+    padding-bottom: 20rpx;
+  }
 
   .meta-btn {
     display: flex;
@@ -718,7 +781,7 @@ watch(
     gap: 10rpx;
     height: 76rpx;
     box-sizing: border-box;
-    padding: 0 26rpx;
+    padding: 0 24rpx;
     background: var(--bg-input-filled);
     border-radius: var(--radius-md);
     font-size: 26rpx;
@@ -738,37 +801,38 @@ watch(
     }
   }
 
-  .remark-trigger {
+  .remark-field {
     flex: 1;
     min-width: 0;
     height: 76rpx;
-    padding: 0 24rpx;
+    padding: 0 22rpx;
     box-sizing: border-box;
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 12rpx;
+    gap: 10rpx;
     background: var(--bg-input-filled);
+    border: 1.5rpx solid transparent;
     border-radius: var(--radius-md);
-    cursor: pointer;
-    transition: background-color 0.15s;
+    transition:
+      border-color 0.16s var(--spring-default),
+      background-color 0.16s;
 
-    &:active {
-      background: var(--bg-tertiary);
+    &.is-focused {
+      border-color: var(--border-focus);
+      background: var(--bg-input);
     }
 
-    .remark-trigger-text {
+    .remark-native-input {
       flex: 1;
       min-width: 0;
+      height: 76rpx;
       font-size: 28rpx;
       color: var(--text-primary);
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
+      background: transparent;
+    }
 
-      &.is-placeholder {
-        color: var(--text-placeholder);
-      }
+    .remark-native-placeholder {
+      color: var(--text-placeholder);
     }
 
     .remark-clear-btn {
@@ -780,143 +844,35 @@ watch(
       margin-right: -6rpx;
     }
   }
-}
 
-.remark-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 700;
-  background: rgba(0, 0, 0, 0.42);
-  display: flex;
-  align-items: flex-start;
-  justify-content: center;
-  padding: calc(var(--status-bar-height, 0px) + 120rpx) 32rpx 0;
-  box-sizing: border-box;
-}
-
-.remark-card {
-  width: 100%;
-  max-width: 680rpx;
-  background: var(--bg-secondary);
-  border: 1rpx solid var(--border-subtle);
-  border-radius: 32rpx;
-  padding: 28rpx 28rpx 24rpx;
-  box-shadow: var(--shadow-lg);
-  box-sizing: border-box;
-}
-
-.remark-card-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16rpx;
-  margin-bottom: 20rpx;
-}
-
-.remark-card-title-row {
-  display: flex;
-  align-items: center;
-  gap: 12rpx;
-  min-width: 0;
-}
-
-.remark-card-title {
-  font-size: 30rpx;
-  font-weight: 700;
-  color: var(--text-primary);
-  flex-shrink: 0;
-}
-
-.remark-card-context {
-  font-size: 22rpx;
-  color: var(--text-tertiary);
-  background: var(--bg-input-filled);
-  padding: 4rpx 14rpx;
-  border-radius: 999rpx;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.remark-card-count {
-  font-size: 22rpx;
-  color: var(--text-tertiary);
-  flex-shrink: 0;
-}
-
-.remark-input-box {
-  display: flex;
-  align-items: center;
-  gap: 12rpx;
-  height: 84rpx;
-  padding: 0 24rpx;
-  background: var(--bg-input-filled);
-  border: 1rpx solid var(--border-subtle);
-  border-radius: 20rpx;
-  box-sizing: border-box;
-}
-
-.remark-native-input {
-  flex: 1;
-  min-width: 0;
-  height: 84rpx;
-  font-size: 28rpx;
-  color: var(--text-primary);
-  background: transparent;
-}
-
-.remark-native-placeholder {
-  color: var(--text-placeholder);
-}
-
-.remark-draft-clear {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  padding: 6rpx;
-}
-
-.remark-card-actions {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 16rpx;
-  margin-top: 22rpx;
-}
-
-.remark-action-btn {
-  height: 68rpx;
-  padding: 0 34rpx;
-  border-radius: 999rpx;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 26rpx;
-  font-weight: 600;
-  cursor: pointer;
-  transition:
-    transform 0.15s var(--spring-default),
-    opacity 0.15s;
-
-  &:active {
-    transform: scale(0.95);
-    opacity: 0.85;
-  }
-
-  &.cancel-btn {
-    background: var(--bg-input-filled);
-    color: var(--text-secondary);
-  }
-
-  &.confirm-btn {
+  .remark-done-btn {
+    height: 76rpx;
+    padding: 0 28rpx;
+    border-radius: var(--radius-md);
     background: var(--color-primary);
     color: #ffffff;
+    font-size: 26rpx;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    cursor: pointer;
+    transition:
+      transform 0.15s var(--spring-default),
+      opacity 0.15s;
+
+    &:active {
+      transform: scale(0.95);
+      opacity: 0.88;
+    }
   }
 }
 
-.tabular {
-  font-variant-numeric: tabular-nums;
+.keyboard-spacer {
+  width: 100%;
+  background: var(--bg-secondary);
+  transition: height 0.16s var(--spring-default);
 }
 
 :deep(.save-action-sheet) {

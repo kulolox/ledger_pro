@@ -42,17 +42,30 @@ const globalStubs = {
   },
 };
 
-describe("TransactionEditor.vue remark floating overlay", () => {
+describe("TransactionEditor.vue keyboard-aligned remark bar", () => {
+  let kbListener: ((res: { height: number }) => void) | null = null;
+
   beforeEach(() => {
     vi.clearAllMocks();
+    kbListener = null;
+    Object.defineProperty(window, "innerHeight", {
+      configurable: true,
+      writable: true,
+      value: 844,
+    });
     (globalThis as any).uni = {
       showToast: vi.fn(),
       vibrateShort: vi.fn(),
       hideKeyboard: vi.fn(),
+      onKeyboardHeightChange: vi.fn((cb: (res: { height: number }) => void) => {
+        kbListener = cb;
+      }),
+      offKeyboardHeightChange: vi.fn(),
+      getSystemInfoSync: vi.fn(() => ({ windowHeight: 844 })),
     };
   });
 
-  it("opens top-anchored remark overlay with adjust-position=false and commits remark", async () => {
+  it("swaps NumberKeyboard out on remark focus and aligns flush with keyboard height without double-offset", async () => {
     const wrapper = mount(TransactionEditor, {
       props: {
         visible: true,
@@ -61,27 +74,40 @@ describe("TransactionEditor.vue remark floating overlay", () => {
       global: { stubs: globalStubs },
     });
 
-    // 初始不渲染输入浮层，仅展示备注触发槽
-    expect(wrapper.find(".remark-overlay").exists()).toBe(false);
-    expect(wrapper.find(".remark-trigger").text()).toContain("添加备注...");
+    const input = wrapper.find("input.remark-native-input");
+    expect(input.exists()).toBe(true);
+    expect(input.attributes("adjust-position")).toBe("false");
+    expect(wrapper.find(".remark-done-btn").exists()).toBe(false);
+    expect(wrapper.find(".kb-stub").exists()).toBe(true);
 
-    // 点击触发槽弹出顶部浮层
-    await wrapper.find(".remark-trigger").trigger("click");
-    expect(wrapper.find(".remark-overlay").exists()).toBe(true);
+    // 聚焦备注：隐藏自定义数字键盘，展示“完成”按钮
+    await input.trigger("focus");
+    expect(wrapper.find(".remark-done-btn").exists()).toBe(true);
+    expect(wrapper.find(".kb-stub").exists()).toBe(false);
 
-    const nativeInput = wrapper.find("input.remark-native-input");
-    expect(nativeInput.exists()).toBe(true);
-    expect(nativeInput.attributes("adjust-position")).toBe("false");
+    // 场景 A（非 adjustResize 平台）：视口高度未变，spacer 精确补足键盘高度 310px
+    kbListener?.({ height: 310 });
+    await flushPromises();
+    expect(wrapper.find(".keyboard-spacer").attributes("style")).toContain(
+      "height: 310px",
+    );
 
-    await nativeInput.setValue("  和朋友吃午饭  ");
-    await wrapper.find(".confirm-btn").trigger("click");
+    // 场景 B（Android adjustResize 平台）：视口已收缩 310px，spacer 归零避免双重上顶
+    (window as any).innerHeight = 534;
+    kbListener?.({ height: 310 });
+    await flushPromises();
+    expect(wrapper.find(".keyboard-spacer").attributes("style")).toContain(
+      "height: 0px",
+    );
 
-    expect(wrapper.find(".remark-overlay").exists()).toBe(false);
-    expect(wrapper.find(".remark-trigger").text()).toContain("和朋友吃午饭");
+    // 点击完成：收起软键盘并恢复数字键盘
+    await wrapper.find(".remark-done-btn").trigger("click");
     expect((globalThis as any).uni.hideKeyboard).toHaveBeenCalled();
+    expect(wrapper.find(".remark-done-btn").exists()).toBe(false);
+    expect(wrapper.find(".kb-stub").exists()).toBe(true);
   });
 
-  it("discards draft on cancel and allows one-tap clear on trigger", async () => {
+  it("restores NumberKeyboard when keyboard closes and allows one-tap clear", async () => {
     const wrapper = mount(TransactionEditor, {
       props: {
         visible: false,
@@ -101,18 +127,21 @@ describe("TransactionEditor.vue remark floating overlay", () => {
     await wrapper.setProps({ visible: true });
     await flushPromises();
 
-    expect(wrapper.find(".remark-trigger").text()).toContain("原有备注");
+    const input = wrapper.find("input.remark-native-input");
+    expect((input.element as HTMLInputElement).value).toBe("原有备注");
 
-    await wrapper.find(".remark-trigger").trigger("click");
-    await wrapper.find("input.remark-native-input").setValue("临时修改");
-    await wrapper.find(".cancel-btn").trigger("click");
+    await input.trigger("focus");
+    kbListener?.({ height: 300 });
+    await flushPromises();
+    expect(wrapper.find(".kb-stub").exists()).toBe(false);
 
-    expect(wrapper.find(".remark-overlay").exists()).toBe(false);
-    expect(wrapper.find(".remark-trigger").text()).toContain("原有备注");
+    // 系统键盘关闭回调 -> 自动恢复数字键盘
+    kbListener?.({ height: 0 });
+    await flushPromises();
+    expect(wrapper.find(".kb-stub").exists()).toBe(true);
 
-    // 直接点清除图标，无需弹键盘
+    // 一键清空备注
     await wrapper.find(".remark-clear-btn").trigger("click");
-    expect(wrapper.find(".remark-overlay").exists()).toBe(false);
-    expect(wrapper.find(".remark-trigger").text()).toContain("添加备注...");
+    expect((input.element as HTMLInputElement).value).toBe("");
   });
 });
