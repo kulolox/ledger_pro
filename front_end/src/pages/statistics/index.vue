@@ -83,6 +83,7 @@
                 v-for="cat in currentCategories"
                 :key="cat.category_id"
                 class="category-item"
+                @click="onSelectCategory(cat)"
               >
                 <view class="cat-left">
                   <view
@@ -96,15 +97,18 @@
                     <text class="cat-count">{{ cat.count }} 笔交易</text>
                   </view>
                 </view>
-                <view class="cat-right">
-                  <text
-                    class="cat-amount"
-                    :class="{ 'income-text': activeTab === 1 }"
-                  >
-                    {{ activeTab === 0 ? "-" : "+"
-                    }}{{ formatCents(cat.amount) }}
-                  </text>
-                  <text class="cat-percent">{{ cat.percent }}%</text>
+                <view class="cat-right-wrap">
+                  <view class="cat-right">
+                    <text
+                      class="cat-amount"
+                      :class="{ 'income-text': activeTab === 1 }"
+                    >
+                      {{ activeTab === 0 ? "-" : "+"
+                      }}{{ formatCents(cat.amount) }}
+                    </text>
+                    <text class="cat-percent">{{ cat.percent }}%</text>
+                  </view>
+                  <wd-icon name="right" size="26rpx" color="var(--text-dim)" />
                 </view>
               </view>
             </view>
@@ -133,6 +137,16 @@
 
         <view class="list-bottom" />
       </scroll-view>
+
+      <!-- 分类聚合账单明细底部弹窗（纯展示，不可点击） -->
+      <CategoryTransactionsPopup
+        v-model:visible="catPopupVisible"
+        :category="selectedCategory"
+        :book-id="currentBookId"
+        :query-mode="queryMode"
+        :year="currentYear"
+        :month="currentMonth"
+      />
     </template>
   </view>
 </template>
@@ -144,6 +158,9 @@ import NavBar from "@/components/NavBar.vue";
 import MonthSelector from "@/components/MonthSelector.vue";
 import EChart from "@/components/EChart.vue";
 import PageLoader from "@/components/PageLoader.vue";
+import CategoryTransactionsPopup, {
+  type CategoryPopupTarget,
+} from "@/components/CategoryTransactionsPopup.vue";
 import { useTransactions } from "@/stores/transactionStore";
 import { useCategories } from "@/stores/categoryStore";
 import { useTheme, syncThemeFromStorage } from "@/stores/themeStore";
@@ -181,6 +198,10 @@ const queryMode = ref<"month" | "year">("month");
 const statsData = ref<MonthlyStats | null>(null);
 const activeTab = ref(0);
 const pageLoading = ref(true);
+const currentBookId = ref(getCurrentBookId());
+
+const catPopupVisible = ref(false);
+const selectedCategory = ref<CategoryPopupTarget | null>(null);
 
 onLoad((options) => {
   if (options?.year) {
@@ -541,10 +562,23 @@ function calcLocalStats(bookId: string) {
   };
 }
 
+function onSelectCategory(cat: CatItem) {
+  selectedCategory.value = {
+    ...cat,
+    type: activeTab.value,
+  };
+  catPopupVisible.value = true;
+}
+
 watch([currentYear, currentMonth, queryMode], () => {
+  catPopupVisible.value = false;
   if (pageInitialized) {
     fetchStats();
   }
+});
+
+watch(activeTab, () => {
+  catPopupVisible.value = false;
 });
 
 onShow(async () => {
@@ -553,6 +587,7 @@ onShow(async () => {
     uni.reLaunch({ url: "/pages/login/index" });
     return;
   }
+  currentBookId.value = getCurrentBookId();
   load();
   loadCategories();
   pageInitialized = true;
@@ -786,8 +821,19 @@ onShow(async () => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 24rpx 4rpx;
+  margin: 0 -12rpx;
+  padding: 24rpx 12rpx;
+  border-radius: 20rpx;
   border-top: 1rpx solid var(--border-subtle);
+  cursor: pointer;
+  transition:
+    background-color 0.15s,
+    transform 0.15s var(--spring-default);
+
+  &:active {
+    background: var(--bg-hover);
+    transform: scale(0.99);
+  }
 }
 
 .insights-header + .category-item {
@@ -841,13 +887,19 @@ onShow(async () => {
   white-space: nowrap;
 }
 
+.cat-right-wrap {
+  display: flex;
+  align-items: center;
+  gap: 10rpx;
+  flex-shrink: 0;
+  margin-left: 20rpx;
+}
+
 .cat-right {
   display: flex;
   flex-direction: column;
   align-items: flex-end;
   gap: 4rpx;
-  flex-shrink: 0;
-  margin-left: 20rpx;
 }
 
 .cat-amount {

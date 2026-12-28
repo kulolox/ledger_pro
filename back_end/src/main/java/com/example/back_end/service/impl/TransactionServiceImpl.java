@@ -331,7 +331,11 @@ public class TransactionServiceImpl extends ServiceImpl<TransactionMapper, Trans
             wrapper.eq(Transaction::getType, type);
         }
         if (categoryId != null) {
-            wrapper.eq(Transaction::getCategoryId, categoryId);
+            if (categoryId == 0L) {
+                wrapper.and(w -> w.isNull(Transaction::getCategoryId).or().eq(Transaction::getCategoryId, 0L));
+            } else {
+                wrapper.eq(Transaction::getCategoryId, categoryId);
+            }
         }
         if (amountMin != null) {
             wrapper.ge(Transaction::getAmount, amountMin);
