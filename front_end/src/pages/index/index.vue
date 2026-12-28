@@ -191,7 +191,7 @@ import {
   getCurrentBookId,
   setCurrentBookId,
 } from "@/utils/storage";
-import { pullFromServer, scheduleSync } from "@/utils/sync";
+import { pullFromServer, scheduleSync, runSyncCycle } from "@/utils/sync";
 import { formatCents, formatDayHeader, formatWeekday } from "@/utils/format";
 import { isSameId } from "@/types/domain";
 import type { UserInfo } from "@/api/common";
@@ -344,7 +344,6 @@ function goStats() {
 // 下拉刷新触发同步
 async function onRefresh() {
   refreshing.value = true;
-  const { runSyncCycle } = await import("@/utils/sync");
   const result = await runSyncCycle(currentBookId.value, false);
   refreshing.value = false;
   if (result.failed > 0) {

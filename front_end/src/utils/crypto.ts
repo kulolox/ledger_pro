@@ -1,5 +1,8 @@
 import "./polyfill";
 import request from "./request";
+// #ifndef H5
+import staticForge from "node-forge";
+// #endif
 
 let cachedPublicKey: string | null = null;
 
@@ -75,8 +78,14 @@ export async function encryptPassword(plaintext: string): Promise<string> {
   // #endif
 
   try {
+    let forge: any = null;
+    // #ifdef H5
     const forgeMod = await import("node-forge");
-    const forge = (forgeMod as any).default || forgeMod;
+    forge = (forgeMod as any).default || forgeMod;
+    // #endif
+    // #ifndef H5
+    forge = staticForge;
+    // #endif
     const pem = `-----BEGIN PUBLIC KEY-----\n${rawKey}\n-----END PUBLIC KEY-----`;
     const publicKey = forge.pki.publicKeyFromPem(pem);
 

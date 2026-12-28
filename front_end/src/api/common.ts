@@ -1,9 +1,22 @@
 import request from "@/utils/request";
 import type { AmountFen, SnowflakeId } from "@/types/domain";
+// #ifndef H5
+import {
+  encryptPassword as staticEncryptPassword,
+  clearPublicKeyCache as staticClearPublicKeyCache,
+} from "@/utils/crypto";
+// #endif
 
 async function encryptPwd(plaintext: string): Promise<string> {
+  let fn: ((p: string) => Promise<string>) | null = null;
+  // #ifdef H5
   const { encryptPassword } = await import("@/utils/crypto");
-  return encryptPassword(plaintext);
+  fn = encryptPassword;
+  // #endif
+  // #ifndef H5
+  fn = staticEncryptPassword;
+  // #endif
+  return fn!(plaintext);
 }
 
 async function withKeyRefreshOnDecryptError<T>(fn: () => Promise<T>): Promise<T> {
@@ -11,8 +24,13 @@ async function withKeyRefreshOnDecryptError<T>(fn: () => Promise<T>): Promise<T>
     return await fn();
   } catch (e: any) {
     if (e?.code === 400 && typeof e?.message === "string" && e.message.includes("密钥")) {
+      // #ifdef H5
       const { clearPublicKeyCache } = await import("@/utils/crypto");
       clearPublicKeyCache();
+      // #endif
+      // #ifndef H5
+      staticClearPublicKeyCache();
+      // #endif
     }
     throw e;
   }
