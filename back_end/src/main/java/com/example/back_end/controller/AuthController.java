@@ -51,12 +51,12 @@ public class AuthController {
     @PostMapping("/logout")
     public Result<Map<String, String>> logout(
             @RequestHeader(value = "Authorization", required = false) String authHeader,
-            @RequestBody Map<String, String> params) {
+            @RequestBody(required = false) Map<String, String> params) {
         String accessToken = null;
         if (authHeader != null && authHeader.startsWith("Bearer ")) {
             accessToken = authHeader.substring(7);
         }
-        authService.logout(accessToken, params.get("refresh_token"));
+        authService.logout(accessToken, params != null ? params.get("refresh_token") : null);
         return Result.ok("已退出登录", Map.of());
     }
 

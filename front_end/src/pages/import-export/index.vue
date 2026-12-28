@@ -332,6 +332,10 @@ function nextExportMonth() {
 
 async function onExport() {
   if (exporting.value) return;
+  if (!currentBookId.value) {
+    uni.showToast({ title: "请先选择账本", icon: "none" });
+    return;
+  }
   exporting.value = true;
   try {
     const params: Record<string, any> = {
@@ -347,22 +351,33 @@ async function onExport() {
       params as Parameters<typeof exportTransactions>[0],
     );
     uni.showToast({ title: "导出成功", icon: "success" });
-  } catch {
-    uni.showToast({ title: "导出失败", icon: "error" });
+  } catch (e: any) {
+    uni.showToast({
+      title: e?.message || "导出失败",
+      icon: "none",
+      duration: 2500,
+    });
   } finally {
     exporting.value = false;
   }
 }
 
+function getAllowedExtensions(): string[] {
+  if (importFormat.value === "excel") return [".xlsx", ".xls"];
+  if (importFormat.value === "csv") return [".csv"];
+  return [".json"];
+}
+
 function onChooseFile() {
+  // #ifdef APP-PLUS
+  chooseFileOnAndroid();
+  return;
+  // #endif
+
+  // #ifndef APP-PLUS
   uni.chooseFile({
     count: 1,
-    extension:
-      importFormat.value === "excel"
-        ? [".xlsx", ".xls"]
-        : importFormat.value === "csv"
-          ? [".csv"]
-          : [".json"],
+    extension: getAllowedExtensions(),
     success: (res: any) => {
       const file = res.tempFiles[0];
       selectedFile.value = {
@@ -374,18 +389,129 @@ function onChooseFile() {
     },
     fail: (err: any) => {
       if (err.errMsg !== "chooseFile:fail cancel") {
-        uni.showToast({ title: "选择文件失败", icon: "error" });
+        uni.showToast({ title: "选择文件失败", icon: "none" });
       }
     },
   });
+  // #endif
 }
+
+// #ifdef APP-PLUS
+function chooseFileOnAndroid() {
+  if (typeof plus === "undefined" || !plus.android) {
+    uni.showToast({ title: "当前环境不支持文件选择", icon: "none" });
+    return;
+  }
+  try {
+    const REQUEST_CODE = 10821;
+    const main = plus.android.runtimeMainActivity() as any;
+    const Intent = plus.android.importClass("android.content.Intent") as any;
+    const intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+    intent.addCategory(Intent.CATEGORY_OPENABLE);
+    intent.setType("*/*");
+
+    const prevHandler = main.onActivityResult;
+    main.onActivityResult = (requestCode: number, resultCode: number, data: any) => {
+      if (requestCode !== REQUEST_CODE) {
+        if (typeof prevHandler === "function") {
+          prevHandler.call(main, requestCode, resultCode, data);
+        }
+        return;
+      }
+      main.onActivityResult = prevHandler;
+      if (resultCode !== -1 || !data) {
+        return;
+      }
+      try {
+        const uri = data.getData();
+        if (!uri) return;
+        const resolver = main.getContentResolver();
+        let displayName = `import.${importFormat.value === "excel" ? "xlsx" : importFormat.value}`;
+        let fileSize = 0;
+
+        const OpenableColumns = plus.android.importClass("android.provider.OpenableColumns") as any;
+        const cursor = resolver.query(uri, null, null, null, null);
+        if (cursor) {
+          try {
+            if (cursor.moveToFirst()) {
+              const nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+              const sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE);
+              if (nameIdx >= 0) {
+                const n = cursor.getString(nameIdx);
+                if (n) displayName = String(n);
+              }
+              if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                fileSize = Number(cursor.getLong(sizeIdx)) || 0;
+              }
+            }
+          } finally {
+            cursor.close();
+          }
+        }
+
+        const lowerName = displayName.toLowerCase();
+        const allowed = getAllowedExtensions();
+        if (!allowed.some((ext) => lowerName.endsWith(ext))) {
+          uni.showToast({
+            title: `请选择 ${allowed.join(" / ")} 文件`,
+            icon: "none",
+          });
+          return;
+        }
+
+        const File = plus.android.importClass("java.io.File") as any;
+        const FileOutputStream = plus.android.importClass("java.io.FileOutputStream") as any;
+        const safeName = `${Date.now()}_${displayName.replace(/[\\/:*?"<>|]/g, "_")}`;
+        const cacheFile = new File(main.getCacheDir(), safeName);
+        const inputStream = resolver.openInputStream(uri);
+        const outputStream = new FileOutputStream(cacheFile);
+        try {
+          const byteClass = plus.android.importClass("java.lang.reflect.Array") as any;
+          const ByteClass = plus.android.importClass("java.lang.Byte") as any;
+          const buffer = byteClass.newInstance(ByteClass.TYPE, 8192);
+          let len = inputStream.read(buffer);
+          while (len > 0) {
+            outputStream.write(buffer, 0, len);
+            len = inputStream.read(buffer);
+          }
+          outputStream.flush();
+        } finally {
+          inputStream.close();
+          outputStream.close();
+        }
+
+        const localPath = `file://${cacheFile.getAbsolutePath()}`;
+        selectedFile.value = {
+          name: displayName,
+          size: fileSize || Number(cacheFile.length()) || 0,
+          path: localPath,
+        };
+        previewFile(localPath);
+      } catch (err: any) {
+        uni.showToast({
+          title: err?.message || "读取所选文件失败",
+          icon: "none",
+        });
+      }
+    };
+
+    main.startActivityForResult(intent, REQUEST_CODE);
+  } catch (err: any) {
+    uni.showToast({
+      title: err?.message || "打开系统文件选择器失败",
+      icon: "none",
+    });
+  }
+}
+// #endif
 
 function parsePreviewType(val: string): number {
   if (!val) return 0;
   const trimmed = val.trim();
-  if (trimmed === "收入") return 1;
-  if (trimmed === "支出") return 0;
-  const n = parseInt(trimmed);
+  if (trimmed === "收入" || trimmed.toLowerCase() === "income") return 1;
+  if (trimmed === "支出" || trimmed.toLowerCase() === "expense") return 0;
+  if (trimmed === "转账" || trimmed.toLowerCase() === "transfer") return 2;
+  const n = parseInt(trimmed, 10);
   return isNaN(n) ? 0 : n;
 }
 
@@ -393,16 +519,80 @@ function parsePreviewAmount(val: string): number {
   return yuanToCents(val);
 }
 
+/** RFC-4180 CSV 单行解析，正确处理 OpenCSV 输出的双引号包裹与转义双引号 */
+function parseCsvLine(line: string): string[] {
+  const result: string[] = [];
+  let cur = "";
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (i + 1 < line.length && line[i + 1] === '"') {
+          cur += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        cur += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ",") {
+      result.push(cur.trim());
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  result.push(cur.trim());
+  return result;
+}
+
+async function readLocalText(filePath: string): Promise<string> {
+  // #ifdef APP-PLUS
+  if (typeof plus !== "undefined" && plus.io) {
+    return await new Promise<string>((resolve) => {
+      plus.io.resolveLocalFileSystemURL(
+        filePath,
+        (entry: any) => {
+          entry.file(
+            (file: any) => {
+              const reader = new plus.io.FileReader();
+              reader.onloadend = (evt: any) => {
+                resolve(String(evt?.target?.result || ""));
+              };
+              reader.onerror = () => resolve("");
+              reader.readAsText(file, "utf-8");
+            },
+            () => resolve(""),
+          );
+        },
+        () => resolve(""),
+      );
+    });
+  }
+  // #endif
+  if (typeof uni.getFileSystemManager === "function") {
+    const fs = uni.getFileSystemManager();
+    return fs.readFileSync(filePath, "utf-8") as string;
+  }
+  if (typeof fetch === "function") {
+    const resp = await fetch(filePath);
+    return await resp.text();
+  }
+  return "";
+}
+
 async function previewFile(filePath: string) {
   try {
-    let data = "";
-    if (typeof uni.getFileSystemManager === "function") {
-      const fs = uni.getFileSystemManager();
-      data = fs.readFileSync(filePath, "utf-8") as string;
-    } else if (typeof fetch === "function") {
-      const resp = await fetch(filePath);
-      data = await resp.text();
+    if (importFormat.value === "excel") {
+      previewData.value = [];
+      return;
     }
+    const raw = await readLocalText(filePath);
+    const data = raw.replace(/^\uFEFF/, "");
     if (!data) {
       previewData.value = [];
       return;
@@ -411,31 +601,35 @@ async function previewFile(filePath: string) {
       const parsed = JSON.parse(data);
       previewData.value = Array.isArray(parsed)
         ? parsed.slice(0, 10).map((item: any) => ({
-            type: parsePreviewType(String(item.type || "")),
-            amount: parsePreviewAmount(String(item.amount || "")),
+            type: parsePreviewType(String(item.type ?? "")),
+            amount: parsePreviewAmount(String(item.amount ?? "")),
             remark: item.remark || "",
           }))
         : [];
     } else if (importFormat.value === "csv") {
-      const lines = data.split("\n").filter((l: string) => l.trim());
+      const lines = data
+        .replace(/\r\n/g, "\n")
+        .replace(/\r/g, "\n")
+        .split("\n")
+        .filter((l: string) => l.trim());
       if (lines.length <= 1) {
         previewData.value = [];
         return;
       }
-      const headers = lines[0].split(",").map((h: string) => h.trim());
+      const headers = parseCsvLine(lines[0]).map((h) => h.toLowerCase());
       const idxType = headers.indexOf("type");
       const idxAmount = headers.indexOf("amount");
       const idxCategory = headers.indexOf("category");
       const idxRemark = headers.indexOf("remark");
       previewData.value = lines.slice(1, 11).map((line: string) => {
-        const cols = line.split(",").map((c: string) => c.trim());
-        const typeVal = parsePreviewType(cols[idxType] || "");
-        const amountVal = parsePreviewAmount(cols[idxAmount] || "");
+        const cols = parseCsvLine(line);
+        const typeVal = parsePreviewType(idxType >= 0 ? cols[idxType] || "" : "");
+        const amountVal = parsePreviewAmount(idxAmount >= 0 ? cols[idxAmount] || "" : "");
         const categoryVal = idxCategory >= 0 ? cols[idxCategory] : "";
         return {
           type: typeVal,
           amount: amountVal,
-          remark: categoryVal || cols[idxRemark] || "",
+          remark: categoryVal || (idxRemark >= 0 ? cols[idxRemark] : "") || "",
         };
       });
     } else {
@@ -448,6 +642,10 @@ async function previewFile(filePath: string) {
 
 async function onImport() {
   if (!selectedFile.value || importing.value) return;
+  if (!currentBookId.value) {
+    uni.showToast({ title: "请先选择账本", icon: "none" });
+    return;
+  }
   const hasOverflow = previewData.value.some(
     (item) => item.amount > MAX_AMOUNT_CENTS || item.amount <= 0,
   );
@@ -473,7 +671,11 @@ async function onImport() {
     await pullFromServer(currentBookId.value);
     uni.showToast({ title: `成功导入 ${result.imported} 条`, icon: "success" });
   } catch (e: any) {
-    uni.showToast({ title: e.message || "导入失败", icon: "error" });
+    uni.showToast({
+      title: e?.message || "导入失败",
+      icon: "none",
+      duration: 2500,
+    });
   } finally {
     importing.value = false;
   }
@@ -489,8 +691,12 @@ async function onDownloadTemplate() {
   try {
     await downloadTemplate(importFormat.value);
     uni.showToast({ title: "模板下载成功", icon: "success" });
-  } catch {
-    uni.showToast({ title: "模板下载失败", icon: "error" });
+  } catch (e: any) {
+    uni.showToast({
+      title: e?.message || "模板下载失败",
+      icon: "none",
+      duration: 2500,
+    });
   }
 }
 

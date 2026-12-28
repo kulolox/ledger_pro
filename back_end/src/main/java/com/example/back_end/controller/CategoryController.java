@@ -43,8 +43,8 @@ public class CategoryController {
     }
 
     @PutMapping("/reorder")
-    public Result<Void> reorder(@RequestBody Map<String, List<Long>> body) {
-        userCategoryService.reorder(body.get("ids"));
+    public Result<Void> reorder(@RequestBody(required = false) Map<String, List<Long>> body) {
+        userCategoryService.reorder(body != null ? body.get("ids") : null);
         return Result.ok();
     }
 

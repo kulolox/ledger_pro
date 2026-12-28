@@ -43,7 +43,7 @@ public class StatisticsServiceImpl extends ServiceImpl<TransactionMapper, Transa
 
     @Override
     public StatisticsResponse monthly(Long bookId, String month) {
-        if (month == null || !month.matches("^\\d{4}-\\d{2}$")) {
+        if (month == null || !month.matches("^\\d{4}-(0[1-9]|1[0-2])$")) {
             throw new BizException("月份格式不正确，应为 YYYY-MM");
         }
         bookOwnershipGuard.requireOwned(bookId);

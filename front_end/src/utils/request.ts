@@ -79,11 +79,11 @@ let refreshPromise: Promise<boolean> | null = null;
 export const tryRefreshToken = async (): Promise<boolean> => {
   if (refreshPromise) return refreshPromise;
 
-  refreshPromise = (async () => {
-    try {
-      const refreshToken = uni.getStorageSync("refreshToken");
-      if (!refreshToken) return false;
+  const refreshToken = uni.getStorageSync("refreshToken");
+  if (!refreshToken) return false;
 
+  const current = (async () => {
+    try {
       const baseURL = getEnv("VITE_API_BASE_URL");
       const res = await new Promise<any>((resolve, reject) => {
         uni.request({
@@ -107,12 +107,15 @@ export const tryRefreshToken = async (): Promise<boolean> => {
       return false;
     } catch {
       return false;
-    } finally {
+    }
+  })().finally(() => {
+    if (refreshPromise === current) {
       refreshPromise = null;
     }
-  })();
+  });
 
-  return refreshPromise;
+  refreshPromise = current;
+  return current;
 };
 
 const getEnv = (key: string): string => {
@@ -417,49 +420,195 @@ class Request {
     });
   }
 
-  async download(url: string, params?: Record<string, any>): Promise<void> {
-    const token = uni.getStorageSync("token");
-    const query = params
-      ? "?" +
-        Object.entries(params)
-          .map(
-            ([k, v]) =>
-              `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`,
-          )
-          .join("&")
-      : "";
-    const fullUrl = this.baseURL + url + query;
+  private buildQueryString(params?: Record<string, any>): string {
+    if (!params) return "";
+    const entries = Object.entries(params).filter(
+      ([, v]) => v !== undefined && v !== null && v !== "",
+    );
+    if (entries.length === 0) return "";
+    return (
+      "?" +
+      entries
+        .map(
+          ([k, v]) =>
+            `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`,
+        )
+        .join("&")
+    );
+  }
 
+  private resolveDownloadFilename(
+    url: string,
+    params?: Record<string, any>,
+    contentDisposition?: string | null,
+  ): string {
+    if (contentDisposition) {
+      const utf8Match = contentDisposition.match(
+        /filename\*=UTF-8''([^;\s]+)/i,
+      );
+      if (utf8Match?.[1]) {
+        return decodeURIComponent(utf8Match[1].replace(/^"|"$/g, ""));
+      }
+      const plainMatch = contentDisposition.match(/filename="?([^";\s]+)"?/i);
+      if (plainMatch?.[1]) {
+        return decodeURIComponent(plainMatch[1]);
+      }
+    }
+    const fmt = String(params?.format || "csv").toLowerCase();
+    const ext = fmt === "excel" || fmt === "xlsx" ? "xlsx" : fmt;
+    if (url.includes("/template")) {
+      return `import_template.${ext}`;
+    }
+    const period = params?.year || params?.month || "export";
+    return `transactions_${period}.${ext}`;
+  }
+
+  private getHeaderIgnoreCase(
+    headers: Record<string, any> | undefined,
+    name: string,
+  ): string {
+    if (!headers) return "";
+    const target = name.toLowerCase();
+    for (const [k, v] of Object.entries(headers)) {
+      if (k.toLowerCase() === target && v != null) {
+        return String(v);
+      }
+    }
+    return "";
+  }
+
+  async download(
+    url: string,
+    params?: Record<string, any>,
+    _retry = false,
+  ): Promise<string | void> {
+    const token = uni.getStorageSync("token");
+    const fullUrl = this.baseURL + url + this.buildQueryString(params);
+
+    // #ifdef APP-PLUS
+    if (typeof plus !== "undefined" || typeof fetch === "undefined") {
+      return this.downloadOnApp(url, fullUrl, token, params, _retry);
+    }
+    // #endif
+
+    // #ifndef APP-PLUS
+    return this.downloadOnH5(url, fullUrl, token, params, _retry);
+    // #endif
+  }
+
+  // #ifdef APP-PLUS
+  private async downloadOnApp(
+    url: string,
+    fullUrl: string,
+    token: string,
+    params?: Record<string, any>,
+    _retry = false,
+  ): Promise<string> {
+    const dlRes = await new Promise<any>((resolve, reject) => {
+      uni.downloadFile({
+        url: fullUrl,
+        header: token ? { Authorization: `Bearer ${token}` } : {},
+        success: resolve,
+        fail: reject,
+      });
+    });
+
+    if (dlRes.statusCode === 401) {
+      if (!_retry) {
+        const refreshed = await tryRefreshToken();
+        if (refreshed) {
+          return (await this.download(url, params, true)) as string;
+        }
+      }
+      uni.removeStorageSync("token");
+      uni.removeStorageSync("refreshToken");
+      uni.reLaunch({ url: "/pages/login/index" });
+      throw new Error("登录已过期，请重新登录");
+    }
+
+    if (dlRes.statusCode < 200 || dlRes.statusCode >= 300 || !dlRes.tempFilePath) {
+      throw new Error(`下载失败: ${dlRes.statusCode || "网络异常"}`);
+    }
+
+    const resHeaders = dlRes.header as Record<string, any> | undefined;
+    const contentDisposition = this.getHeaderIgnoreCase(
+      resHeaders,
+      "Content-Disposition",
+    );
+    const contentType = this.getHeaderIgnoreCase(resHeaders, "Content-Type");
+
+    // 后端业务异常统一返回 HTTP 200 + Result JSON（无 Content-Disposition）
+    if (!contentDisposition && contentType.toLowerCase().includes("application/json")) {
+      const jsonText = await this.readAppFileText(dlRes.tempFilePath);
+      if (jsonText) {
+        try {
+          const parsed = JSON.parse(jsonText);
+          if (parsed && typeof parsed.code === "number" && parsed.code !== 0 && parsed.code !== 200) {
+            throw new Error(parsed.message || "下载失败");
+          }
+        } catch (err: any) {
+          if (err instanceof Error && err.message && !err.message.includes("JSON")) {
+            throw err;
+          }
+        }
+      }
+    }
+
+    const filename = this.resolveDownloadFilename(url, params, contentDisposition);
+    return this.saveAndOpenAppFile(dlRes.tempFilePath, filename);
+  }
+  // #endif
+
+  // #ifndef APP-PLUS
+  private async downloadOnH5(
+    url: string,
+    fullUrl: string,
+    token: string,
+    params?: Record<string, any>,
+    _retry = false,
+  ): Promise<void> {
     const response = await fetch(fullUrl, {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
     });
 
     if (response.status === 401) {
-      const refreshed = await tryRefreshToken();
-      if (refreshed) {
-        return this.download(url, params);
+      if (!_retry) {
+        const refreshed = await tryRefreshToken();
+        if (refreshed) {
+          await this.download(url, params, true);
+          return;
+        }
       }
       uni.removeStorageSync("token");
       uni.removeStorageSync("refreshToken");
       uni.reLaunch({ url: "/pages/login/index" });
-      return;
+      throw new Error("登录已过期，请重新登录");
     }
 
     if (!response.ok) {
       throw new Error(`下载失败: ${response.status}`);
     }
 
-    const blob = await response.blob();
     const contentDisposition = response.headers.get("Content-Disposition");
-    let filename = "download";
-    if (contentDisposition) {
-      const match = contentDisposition.match(
-        /filename\*?=(?:UTF-8'')?([^;\s]+)/,
-      );
-      if (match) {
-        filename = decodeURIComponent(match[1]);
+    const contentType = response.headers.get("Content-Type") || "";
+
+    // 后端业务异常统一返回 HTTP 200 + Result JSON（无 Content-Disposition），不可误存为文件
+    if (!contentDisposition && contentType.toLowerCase().includes("application/json")) {
+      const cloned = response.clone();
+      try {
+        const parsed = await cloned.json();
+        if (parsed && typeof parsed.code === "number" && parsed.code !== 0 && parsed.code !== 200) {
+          throw new Error(parsed.message || "下载失败");
+        }
+      } catch (err: any) {
+        if (err instanceof Error && err.message && !err.message.includes("JSON")) {
+          throw err;
+        }
       }
     }
+
+    const blob = await response.blob();
+    const filename = this.resolveDownloadFilename(url, params, contentDisposition);
 
     const blobUrl = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -470,13 +619,98 @@ class Request {
     document.body.removeChild(a);
     URL.revokeObjectURL(blobUrl);
   }
+  // #endif
 
-  upload<T = any>(
+  // #ifdef APP-PLUS
+  private readAppFileText(filePath: string): Promise<string> {
+    return new Promise((resolve) => {
+      if (typeof plus === "undefined" || !plus.io) {
+        resolve("");
+        return;
+      }
+      plus.io.resolveLocalFileSystemURL(
+        filePath,
+        (entry: any) => {
+          entry.file(
+            (file: any) => {
+              const reader = new plus.io.FileReader();
+              reader.onloadend = (evt: any) => {
+                resolve(String(evt?.target?.result || ""));
+              };
+              reader.onerror = () => resolve("");
+              reader.readAsText(file, "utf-8");
+            },
+            () => resolve(""),
+          );
+        },
+        () => resolve(""),
+      );
+    });
+  }
+
+  private async saveAndOpenAppFile(
+    tempFilePath: string,
+    filename: string,
+  ): Promise<string> {
+    const safeName = filename.replace(/[\\/:*?"<>|]/g, "_");
+    let targetPath = tempFilePath;
+
+    if (typeof plus !== "undefined" && plus.io) {
+      targetPath = await new Promise<string>((resolve) => {
+        plus.io.resolveLocalFileSystemURL(
+          tempFilePath,
+          (srcEntry: any) => {
+            plus.io.resolveLocalFileSystemURL(
+              "_downloads/",
+              (dirEntry: any) => {
+                const stamped = `${Date.now()}_${safeName}`;
+                srcEntry.copyTo(
+                  dirEntry,
+                  stamped,
+                  (newEntry: any) => {
+                    resolve(newEntry.toLocalURL ? newEntry.toLocalURL() : `_downloads/${stamped}`);
+                  },
+                  () => resolve(tempFilePath),
+                );
+              },
+              () => resolve(tempFilePath),
+            );
+          },
+          () => resolve(tempFilePath),
+        );
+      });
+    }
+
+    // 优先调起系统应用打开或分享，若无默认处理程序则静默保留本地路径
+    try {
+      await new Promise<void>((resolve) => {
+        uni.openDocument({
+          filePath: targetPath,
+          showMenu: true,
+          success: () => resolve(),
+          fail: () => {
+            if (typeof plus !== "undefined" && plus.runtime?.openFile) {
+              plus.runtime.openFile(targetPath, {}, () => resolve());
+            } else {
+              resolve();
+            }
+          },
+        });
+      });
+    } catch {
+      // 文件已保存到本地，打开失败不视为导出失败
+    }
+    return targetPath;
+  }
+  // #endif
+
+  async upload<T = any>(
     url: string,
     filePath: string,
     formData?: Record<string, any>,
+    _retry = false,
   ): Promise<T> {
-    return new Promise((resolve, reject) => {
+    const res = await new Promise<any>((resolve, reject) => {
       const token = uni.getStorageSync("token");
       uni.uploadFile({
         url: this.baseURL + url,
@@ -484,23 +718,44 @@ class Request {
         name: "file",
         formData,
         header: token ? { Authorization: `Bearer ${token}` } : {},
-        success: (res) => {
-          try {
-            const data = JSON.parse(res.data);
-            if (data.code === 0 || data.code === 200) {
-              resolve(data.data as T);
-            } else {
-              reject(new Error(data.message || "上传失败"));
-            }
-          } catch {
-            reject(new Error("解析响应失败"));
-          }
-        },
-        fail: (err) => {
-          reject(err);
-        },
+        success: resolve,
+        fail: reject,
       });
     });
+
+    let parsed: any = null;
+    try {
+      parsed = typeof res.data === "string" ? JSON.parse(res.data) : res.data;
+    } catch {
+      if (res.statusCode === 401) {
+        parsed = { code: 401, message: "登录已过期，请重新登录" };
+      } else {
+        throw new Error(`上传失败(${res.statusCode || "解析响应异常"})`);
+      }
+    }
+
+    const is401 = res.statusCode === 401 || parsed?.code === 401;
+    if (is401) {
+      if (!_retry) {
+        const refreshed = await tryRefreshToken();
+        if (refreshed) {
+          return this.upload<T>(url, filePath, formData, true);
+        }
+      }
+      uni.removeStorageSync("token");
+      uni.removeStorageSync("refreshToken");
+      uni.reLaunch({ url: "/pages/login/index" });
+      throw new Error(parsed?.message || "登录已过期，请重新登录");
+    }
+
+    if (res.statusCode >= 400) {
+      throw new Error(parsed?.message || `上传失败: ${res.statusCode}`);
+    }
+
+    if (parsed?.code === 0 || parsed?.code === 200) {
+      return parsed.data as T;
+    }
+    throw new Error(parsed?.message || "上传失败");
   }
 }
 

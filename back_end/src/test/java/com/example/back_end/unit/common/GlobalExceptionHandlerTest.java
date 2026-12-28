@@ -13,7 +13,12 @@ import org.junit.jupiter.api.Test;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.validation.BindingResult;
 import org.springframework.validation.FieldError;
+import org.springframework.web.HttpRequestMethodNotSupportedException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
+import org.springframework.web.bind.MissingServletRequestParameterException;
+import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
+import org.springframework.web.multipart.MaxUploadSizeExceededException;
+import org.springframework.web.multipart.support.MissingServletRequestPartException;
 
 @DisplayName("GlobalExceptionHandler Unit Tests")
 class GlobalExceptionHandlerTest {
@@ -76,5 +81,32 @@ class GlobalExceptionHandlerTest {
         Result<Void> res = handler.handleException(ex);
         assertEquals(500, res.getCode());
         assertEquals("服务器内部错误", res.getMessage());
+    }
+
+    @Test
+    @DisplayName("handleMissingParam/Part/TypeMismatch/MaxUploadSize/MethodNotSupported: 返回友好业务错误码")
+    void handleMvcParameterExceptions() {
+        Result<Void> missingParam =
+                handler.handleMissingParam(new MissingServletRequestParameterException("month", "String"));
+        assertEquals(400, missingParam.getCode());
+        assertTrue(missingParam.getMessage().contains("month"));
+
+        Result<Void> missingPart = handler.handleMissingPart(new MissingServletRequestPartException("file"));
+        assertEquals(400, missingPart.getCode());
+        assertTrue(missingPart.getMessage().contains("file"));
+
+        MethodArgumentTypeMismatchException mismatch = mock(MethodArgumentTypeMismatchException.class);
+        when(mismatch.getName()).thenReturn("book_id");
+        Result<Void> mismatchRes = handler.handleTypeMismatch(mismatch);
+        assertEquals(400, mismatchRes.getCode());
+        assertTrue(mismatchRes.getMessage().contains("book_id"));
+
+        Result<Void> maxSize = handler.handleMaxUploadSize(new MaxUploadSizeExceededException(5 * 1024 * 1024));
+        assertEquals(400, maxSize.getCode());
+        assertTrue(maxSize.getMessage().contains("5MB"));
+
+        Result<Void> methodNotAllowed =
+                handler.handleMethodNotSupported(new HttpRequestMethodNotSupportedException("DELETE"));
+        assertEquals(405, methodNotAllowed.getCode());
     }
 }

@@ -267,12 +267,18 @@ public class TransactionServiceImpl extends ServiceImpl<TransactionMapper, Trans
 
     @Override
     public TransactionListResponse list(Long bookId, String month, Integer page, Integer size) {
+        if (month == null || !month.matches("^\\d{4}-(0[1-9]|1[0-2])$")) {
+            throw new BizException("月份格式不正确，应为 YYYY-MM");
+        }
         bookOwnershipGuard.requireOwned(bookId);
+
+        int safePage = page == null || page < 1 ? 1 : page;
+        int safeSize = size == null || size < 1 ? 50 : Math.min(size, 2000);
 
         Long userId = AuthUtils.getCurrentUserId();
         long version = cacheVersionService.getVersion(userId, bookId);
         // 缓存 key 含版本号与 size：O(1) 精确失效且避免不同 page size 串读；Redis 异常自动 fail-open 回源 MySQL
-        String cacheKey = userId + "::" + bookId + "::v" + version + "::" + month + "::" + page + "::" + size;
+        String cacheKey = userId + "::" + bookId + "::v" + version + "::" + month + "::" + safePage + "::" + safeSize;
         TransactionListResponse cached =
                 SafeCacheOps.get(cacheManager, TX_CACHE_NAME, cacheKey, TransactionListResponse.class);
         if (cached != null) {
@@ -282,7 +288,7 @@ public class TransactionServiceImpl extends ServiceImpl<TransactionMapper, Trans
         LocalDateTime monthStart = LocalDateTime.parse(month + "-01T00:00:00");
         LocalDateTime monthEnd = monthStart.plusMonths(1);
 
-        Page<Transaction> pageObj = new Page<>(page, size);
+        Page<Transaction> pageObj = new Page<>(safePage, safeSize);
         var result = lambdaQuery()
                 .eq(Transaction::getBookId, bookId)
                 .ge(Transaction::getTransTime, monthStart)
@@ -320,7 +326,9 @@ public class TransactionServiceImpl extends ServiceImpl<TransactionMapper, Trans
             }
         }
 
-        Page<Transaction> pageObj = new Page<>(page, size);
+        int safePage = page == null || page < 1 ? 1 : page;
+        int safeSize = size == null || size < 1 ? 50 : Math.min(size, 2000);
+        Page<Transaction> pageObj = new Page<>(safePage, safeSize);
         LambdaQueryWrapper<Transaction> wrapper = new LambdaQueryWrapper<>();
         wrapper.in(Transaction::getBookId, bookIds);
 
@@ -344,7 +352,7 @@ public class TransactionServiceImpl extends ServiceImpl<TransactionMapper, Trans
             wrapper.le(Transaction::getAmount, amountMax);
         }
         if (dateFrom != null && !dateFrom.isBlank()) {
-            wrapper.ge(Transaction::getTransTime, LocalDateTime.parse(dateFrom.trim() + "T00:00:00"));
+            wrapper.ge(Transaction::getTransTime, parseDateBoundary(dateFrom, true));
         } else {
             wrapper.ge(
                     Transaction::getTransTime,
@@ -355,7 +363,7 @@ public class TransactionServiceImpl extends ServiceImpl<TransactionMapper, Trans
                             .withSecond(0));
         }
         if (dateTo != null && !dateTo.isBlank()) {
-            wrapper.le(Transaction::getTransTime, LocalDateTime.parse(dateTo.trim() + "T23:59:59"));
+            wrapper.le(Transaction::getTransTime, parseDateBoundary(dateTo, false));
         }
 
         wrapper.orderByDesc(Transaction::getTransTime);
@@ -427,7 +435,7 @@ public class TransactionServiceImpl extends ServiceImpl<TransactionMapper, Trans
             tx.setRemark(SanitizeUtils.escapeHtml(remark));
         }
         if (transTime != null && !transTime.isBlank()) {
-            tx.setTransTime(TransTimeParser.parse(transTime));
+            tx.setTransTime(parseTransTimeOrThrow(transTime));
         }
     }
 
@@ -445,8 +453,25 @@ public class TransactionServiceImpl extends ServiceImpl<TransactionMapper, Trans
         tx.setRemark(req.remark() != null ? SanitizeUtils.escapeHtml(req.remark()) : "");
         tx.setTransTime(
                 req.trans_time() != null && !req.trans_time().isBlank()
-                        ? TransTimeParser.parse(req.trans_time())
+                        ? parseTransTimeOrThrow(req.trans_time())
                         : LocalDateTime.now());
         return tx;
+    }
+
+    private LocalDateTime parseTransTimeOrThrow(String raw) {
+        try {
+            return TransTimeParser.parse(raw);
+        } catch (Exception e) {
+            throw new BizException("交易时间格式不正确");
+        }
+    }
+
+    private LocalDateTime parseDateBoundary(String raw, boolean startOfDay) {
+        String trimmed = raw.trim();
+        try {
+            return LocalDateTime.parse(trimmed + (startOfDay ? "T00:00:00" : "T23:59:59"));
+        } catch (Exception e) {
+            throw new BizException("日期格式不正确，应为 YYYY-MM-DD");
+        }
     }
 }
