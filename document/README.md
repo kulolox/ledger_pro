@@ -6,7 +6,6 @@
 
 ## 核心文档快速导航
 
-- 📘 **产品需求与功能规格** → [specs/产品需求.md](./specs/产品需求.md)
 - 🏗️ **全栈架构与部署设计** → [design/architecture.md](./design/architecture.md)
 - 🔌 **RESTful API 接口契约** → [specs/API接口清单.md](./specs/API接口清单.md)
 - 🗄️ **数据库表结构设计 (DDL)** → [specs/schema.sql](./specs/schema.sql)
@@ -32,7 +31,6 @@ document/
 ### 1. `specs/` —— 业务与技术规格
 | 文件 | 类型 | 内容说明 | 维护状态 |
 | :--- | :--- | :--- | :--- |
-| **`产品需求.md`** | Markdown | 产品定义、目标用户、核心功能阵型与页面流转定义 | 核心资产 |
 | **`API接口清单.md`** | Markdown | 认证、账本、分类、记账流水、查询、导入导出全量 REST 契约 | 核心资产 |
 | **`schema.sql`** | SQL | MySQL 8.0 完整建表脚本（含 utf8mb4、TINYINT、多租户硬隔离索引） | 核心资产 |
 
