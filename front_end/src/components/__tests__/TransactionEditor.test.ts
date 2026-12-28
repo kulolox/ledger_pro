@@ -48,11 +48,6 @@ describe("TransactionEditor.vue keyboard-aligned remark bar", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     kbListener = null;
-    Object.defineProperty(window, "innerHeight", {
-      configurable: true,
-      writable: true,
-      value: 844,
-    });
     (globalThis as any).uni = {
       showToast: vi.fn(),
       vibrateShort: vi.fn(),
@@ -61,11 +56,11 @@ describe("TransactionEditor.vue keyboard-aligned remark bar", () => {
         kbListener = cb;
       }),
       offKeyboardHeightChange: vi.fn(),
-      getSystemInfoSync: vi.fn(() => ({ windowHeight: 844 })),
+      getSystemInfoSync: vi.fn(() => ({ platform: "android", windowHeight: 844 })),
     };
   });
 
-  it("swaps NumberKeyboard out on remark focus and aligns flush with keyboard height without double-offset", async () => {
+  it("keeps NumberKeyboard mounted on focus (zero pre-collapse bounce) and toggles via CSS on keyboardheightchange", async () => {
     const wrapper = mount(TransactionEditor, {
       props: {
         visible: true,
@@ -78,36 +73,40 @@ describe("TransactionEditor.vue keyboard-aligned remark bar", () => {
     expect(input.exists()).toBe(true);
     expect(input.attributes("adjust-position")).toBe("false");
     expect(wrapper.find(".remark-done-btn").exists()).toBe(false);
-    expect(wrapper.find(".kb-stub").exists()).toBe(true);
+    expect(wrapper.find(".kb-panel").classes()).not.toContain("is-hidden");
 
-    // 聚焦备注：隐藏自定义数字键盘，展示“完成”按钮
+    // 聚焦瞬间不提前隐藏数字键盘，避免“先下塌再上顶”的回弹卡顿
     await input.trigger("focus");
-    expect(wrapper.find(".remark-done-btn").exists()).toBe(true);
-    expect(wrapper.find(".kb-stub").exists()).toBe(false);
+    expect(wrapper.find(".kb-panel").classes()).not.toContain("is-hidden");
 
-    // 场景 A（非 adjustResize 平台）：视口高度未变，spacer 精确补足键盘高度 310px
+    // Android App 软键盘真正弹起：CSS 瞬切隐藏数字键盘，且不渲染多余 spacer（0px）
+    kbListener?.({ height: 310 });
+    await flushPromises();
+    expect(wrapper.find(".kb-panel").classes()).toContain("is-hidden");
+    expect(wrapper.find(".kb-stub").exists()).toBe(true); // 仍常驻 DOM，无卸载重建开销
+    expect(wrapper.find(".keyboard-spacer").exists()).toBe(false);
+
+    // iOS App 不缩视口：补齐精确键盘高度 310px
+    (globalThis as any).uni.getSystemInfoSync = vi.fn(() => ({
+      platform: "ios",
+      windowHeight: 844,
+    }));
     kbListener?.({ height: 310 });
     await flushPromises();
     expect(wrapper.find(".keyboard-spacer").attributes("style")).toContain(
       "height: 310px",
     );
 
-    // 场景 B（Android adjustResize 平台）：视口已收缩 310px，spacer 归零避免双重上顶
-    (window as any).innerHeight = 534;
-    kbListener?.({ height: 310 });
-    await flushPromises();
-    expect(wrapper.find(".keyboard-spacer").attributes("style")).toContain(
-      "height: 0px",
-    );
-
-    // 点击完成：收起软键盘并恢复数字键盘
-    await wrapper.find(".remark-done-btn").trigger("click");
+    // 键盘确认键：通知收起系统键盘；键盘真正收起回调后恢复数字键盘
+    await input.trigger("confirm");
     expect((globalThis as any).uni.hideKeyboard).toHaveBeenCalled();
-    expect(wrapper.find(".remark-done-btn").exists()).toBe(false);
-    expect(wrapper.find(".kb-stub").exists()).toBe(true);
+    kbListener?.({ height: 0 });
+    await flushPromises();
+    expect(wrapper.find(".kb-panel").classes()).not.toContain("is-hidden");
+    expect(wrapper.find(".keyboard-spacer").exists()).toBe(false);
   });
 
-  it("restores NumberKeyboard when keyboard closes and allows one-tap clear", async () => {
+  it("allows one-tap clear on existing remark", async () => {
     const wrapper = mount(TransactionEditor, {
       props: {
         visible: false,
@@ -130,17 +129,6 @@ describe("TransactionEditor.vue keyboard-aligned remark bar", () => {
     const input = wrapper.find("input.remark-native-input");
     expect((input.element as HTMLInputElement).value).toBe("原有备注");
 
-    await input.trigger("focus");
-    kbListener?.({ height: 300 });
-    await flushPromises();
-    expect(wrapper.find(".kb-stub").exists()).toBe(false);
-
-    // 系统键盘关闭回调 -> 自动恢复数字键盘
-    kbListener?.({ height: 0 });
-    await flushPromises();
-    expect(wrapper.find(".kb-stub").exists()).toBe(true);
-
-    // 一键清空备注
     await wrapper.find(".remark-clear-btn").trigger("click");
     expect((input.element as HTMLInputElement).value).toBe("");
   });

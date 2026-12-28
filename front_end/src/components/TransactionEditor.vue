@@ -44,7 +44,7 @@
           <text class="amount-number">{{ rawInput || "0" }}</text>
         </view>
 
-        <view class="meta-row" :class="{ 'is-remark-editing': isRemarkFocused }">
+        <view class="meta-row">
           <view class="meta-btn" @click="openDatePicker">
             <wd-icon name="calendar" size="28rpx" color="var(--color-primary)" />
             <text class="meta-text">{{ transDate }}</text>
@@ -78,24 +78,17 @@
               />
             </view>
           </view>
-          <view
-            v-if="isRemarkFocused"
-            class="remark-done-btn"
-            @touchstart.prevent
-            @mousedown.prevent
-            @click.stop="finishRemarkEdit"
-          >
-            <text>完成</text>
-          </view>
         </view>
 
-        <NumberKeyboard
-          v-if="!isRemarkFocused"
-          @keyPress="onKeyPress"
-          @keyLongPress="onKeyLongPress"
-        />
+        <!-- 保持数字键盘常驻 DOM：仅在真机软键盘实际弹起时用 display:none 瞬切，避免焦点瞬间先塌陷再上顶的回弹与 16 键重建卡顿 -->
+        <view class="kb-panel" :class="{ 'is-hidden': isSoftKeyboardOpen }">
+          <NumberKeyboard
+            @keyPress="onKeyPress"
+            @keyLongPress="onKeyLongPress"
+          />
+        </view>
         <view
-          v-else
+          v-if="kbSpacerPx > 0"
           class="keyboard-spacer"
           :style="keyboardSpacerStyle"
         />
@@ -176,9 +169,8 @@ const expressionParts = ref<string[]>([]);
 const selectedCategory = ref("");
 const remark = ref("");
 const isRemarkFocused = ref(false);
+const isSoftKeyboardOpen = ref(false);
 const kbSpacerPx = ref(0);
-let baseWindowHeight = 0;
-let kbRecalcTimer: ReturnType<typeof setTimeout> | null = null;
 const transTimestamp = ref(Date.now());
 const transDate = computed(() => timestampToDateStr(transTimestamp.value));
 const showDatePicker = ref(false);
@@ -191,25 +183,22 @@ const keyboardSpacerStyle = computed(() => ({
   height: `${kbSpacerPx.value}px`,
 }));
 
-function readWindowHeight(): number {
-  if (typeof window !== "undefined" && window.innerHeight > 0) {
-    return window.innerHeight;
-  }
+function isAndroidApp(): boolean {
   try {
     if (typeof uni !== "undefined" && typeof uni.getSystemInfoSync === "function") {
-      return uni.getSystemInfoSync().windowHeight || 0;
+      const info = uni.getSystemInfoSync();
+      const platform = String(info?.platform || info?.osName || "").toLowerCase();
+      if (platform === "android") return true;
     }
+    // #ifdef APP-PLUS
+    if (typeof plus !== "undefined" && plus.os?.name === "Android") {
+      return true;
+    }
+    // #endif
   } catch {
     // ignore
   }
-  return 0;
-}
-
-function clearKbRecalcTimer() {
-  if (kbRecalcTimer !== null) {
-    clearTimeout(kbRecalcTimer);
-    kbRecalcTimer = null;
-  }
+  return false;
 }
 
 function hideSoftKeyboard() {
@@ -223,74 +212,55 @@ function hideSoftKeyboard() {
 }
 
 /**
- * 计算备注框贴紧系统软键盘所需的额外底部占位：
- * - 若系统已通过 adjustResize 收缩视口（Android App 默认），bottom: 0 本身已与键盘顶边对齐，额外占位为 0；
- * - 若系统未收缩视口（iOS / adjust-position=false 场景），自动补足键盘高度，使备注行紧贴键盘上方。
+ * 仅在系统软键盘真实弹起/收起（onKeyboardHeightChange）时瞬切自定义数字键盘：
+ * - 不在 focus 瞬间提前销毁键盘，消除“先往下塌 256px 再往上弹 310px”的剧烈回弹与 16 键重建卡顿；
+ * - Android App（adjustResize）底部占位固定 0px；iOS / 非 adjustResize 平台按实际键盘高度补齐。
  */
-function syncKeyboardOffset(rawKbHeight: number) {
-  if (!props.visible || !isRemarkFocused.value || rawKbHeight <= 0) {
-    kbSpacerPx.value = 0;
-    return;
-  }
-  const curH = readWindowHeight();
-  const baseH = Math.max(baseWindowHeight, curH);
-  const viewportShrunk = baseH > 0 && curH > 0 ? Math.max(0, baseH - curH) : 0;
-  if (viewportShrunk >= rawKbHeight * 0.6) {
-    kbSpacerPx.value = 0;
-  } else {
-    kbSpacerPx.value = Math.max(0, Math.round(rawKbHeight - viewportShrunk));
-  }
-}
-
 const handleKeyboardHeightChange = (res: { height: number }) => {
   const h = Number(res?.height || 0);
-  clearKbRecalcTimer();
   if (h > 0) {
     if (!props.visible) return;
+    isSoftKeyboardOpen.value = true;
     isRemarkFocused.value = true;
-    syncKeyboardOffset(h);
-    // 部分 Android 机型 onKeyboardHeightChange 早于 WebView resize 触发，延迟复核避免双重上移
-    kbRecalcTimer = setTimeout(() => {
-      kbRecalcTimer = null;
-      syncKeyboardOffset(h);
-    }, 80);
+    kbSpacerPx.value = isAndroidApp() ? 0 : Math.round(h);
   } else {
+    isSoftKeyboardOpen.value = false;
     kbSpacerPx.value = 0;
     isRemarkFocused.value = false;
   }
 };
 
 const handleVisualViewportResize = () => {
-  if (!props.visible || !isRemarkFocused.value) return;
+  if (!props.visible) return;
   if (typeof window === "undefined" || !window.visualViewport) return;
   const vvHeight = window.visualViewport.height;
-  const layoutHeight = window.innerHeight || baseWindowHeight;
+  const layoutHeight = window.innerHeight || 0;
   const kbHeight = Math.max(0, Math.round(layoutHeight - vvHeight));
   if (kbHeight > 80) {
+    isSoftKeyboardOpen.value = true;
     kbSpacerPx.value = kbHeight;
   } else if (kbHeight < 40) {
+    isSoftKeyboardOpen.value = false;
     kbSpacerPx.value = 0;
   }
 };
 
 function onRemarkFocus() {
-  if (baseWindowHeight <= 0) {
-    baseWindowHeight = readWindowHeight();
-  }
   isRemarkFocused.value = true;
 }
 
 function onRemarkBlur() {
-  clearKbRecalcTimer();
   isRemarkFocused.value = false;
-  kbSpacerPx.value = 0;
+  if (!isSoftKeyboardOpen.value) {
+    kbSpacerPx.value = 0;
+  }
 }
 
 function finishRemarkEdit() {
-  if (!isRemarkFocused.value && kbSpacerPx.value === 0) return;
-  clearKbRecalcTimer();
+  if (!isRemarkFocused.value && !isSoftKeyboardOpen.value && kbSpacerPx.value === 0) {
+    return;
+  }
   isRemarkFocused.value = false;
-  kbSpacerPx.value = 0;
   hideSoftKeyboard();
 }
 
@@ -304,7 +274,6 @@ function clearRemark() {
 }
 
 onMounted(() => {
-  baseWindowHeight = readWindowHeight();
   try {
     if (
       typeof uni !== "undefined" &&
@@ -321,7 +290,6 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
-  clearKbRecalcTimer();
   try {
     if (
       typeof uni !== "undefined" &&
@@ -613,12 +581,10 @@ const handleSave = async (keepOpen: boolean) => {
 watch(
   () => props.visible,
   (val) => {
-    clearKbRecalcTimer();
     isRemarkFocused.value = false;
+    isSoftKeyboardOpen.value = false;
     kbSpacerPx.value = 0;
     if (val) {
-      const curH = readWindowHeight();
-      if (curH > 0) baseWindowHeight = curH;
       resetInput();
       showDatePicker.value = false;
 
@@ -768,12 +734,7 @@ watch(
   display: flex;
   align-items: center;
   gap: 16rpx;
-  padding: 20rpx 32rpx 12rpx;
-  transition: padding-bottom 0.16s var(--spring-default);
-
-  &.is-remark-editing {
-    padding-bottom: 20rpx;
-  }
+  padding: 20rpx 32rpx 16rpx;
 
   .meta-btn {
     display: flex;
@@ -844,35 +805,17 @@ watch(
       margin-right: -6rpx;
     }
   }
+}
 
-  .remark-done-btn {
-    height: 76rpx;
-    padding: 0 28rpx;
-    border-radius: var(--radius-md);
-    background: var(--color-primary);
-    color: #ffffff;
-    font-size: 26rpx;
-    font-weight: 600;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-    cursor: pointer;
-    transition:
-      transform 0.15s var(--spring-default),
-      opacity 0.15s;
-
-    &:active {
-      transform: scale(0.95);
-      opacity: 0.88;
-    }
+.kb-panel {
+  &.is-hidden {
+    display: none;
   }
 }
 
 .keyboard-spacer {
   width: 100%;
   background: var(--bg-secondary);
-  transition: height 0.16s var(--spring-default);
 }
 
 :deep(.save-action-sheet) {
