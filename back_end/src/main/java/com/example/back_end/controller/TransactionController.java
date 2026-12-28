@@ -3,6 +3,7 @@ package com.example.back_end.controller;
 import com.example.back_end.common.Result;
 import com.example.back_end.dto.request.BatchCreateRequest;
 import com.example.back_end.dto.request.BatchDeleteRequest;
+import com.example.back_end.dto.request.BatchUpdateRequest;
 import com.example.back_end.dto.request.TransactionRequest;
 import com.example.back_end.dto.response.TransactionListResponse;
 import com.example.back_end.dto.response.TransactionResponse;
@@ -41,6 +42,11 @@ public class TransactionController {
     @PostMapping("/batch")
     public Result<Map<String, Object>> createBatch(@Valid @RequestBody BatchCreateRequest req) {
         return Result.ok("批量记账成功", transactionService.createBatch(req));
+    }
+
+    @PutMapping("/batch")
+    public Result<Map<String, Object>> updateBatch(@Valid @RequestBody BatchUpdateRequest req) {
+        return Result.ok("批量修改成功", transactionService.updateBatch(req));
     }
 
     @PostMapping("/batch-delete")

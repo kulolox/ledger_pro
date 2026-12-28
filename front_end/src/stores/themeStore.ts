@@ -21,7 +21,25 @@ const themeMode = ref<ThemeMode>(getInitialTheme());
 const PAGE_SELECTORS =
   "uni-page-body, page, .home-page, .login-page, .auth-page, .stats-page, .category-page, .search-page, .profile-page, .import-export-page, .page";
 
-export function syncStatusBarStyle(mode: ThemeMode = themeMode.value) {
+let statusBarTimers: Array<ReturnType<typeof setTimeout>> = [];
+let lastStatusBarMode: ThemeMode | null = null;
+
+function clearStatusBarTimers() {
+  for (const timer of statusBarTimers) {
+    clearTimeout(timer);
+  }
+  statusBarTimers = [];
+}
+
+export function syncStatusBarStyle(
+  mode: ThemeMode = themeMode.value,
+  force = false,
+) {
+  if (!force && lastStatusBarMode === mode) {
+    return;
+  }
+  lastStatusBarMode = mode;
+
   const isDark = mode === "dark";
   const statusStyle = isDark ? "light" : "dark"; // 5+App: light为白字(深色背景)，dark为黑字(浅色背景)
   const frontColor = isDark ? "#ffffff" : "#000000";
@@ -32,13 +50,11 @@ export function syncStatusBarStyle(mode: ThemeMode = themeMode.value) {
     try {
       // @ts-ignore
       if (typeof plus !== "undefined") {
-        // 1. 顶部状态栏文字颜色
         if (plus.navigator) {
           // @ts-ignore
           plus.navigator.setStatusBarStyle(statusStyle);
         }
 
-        // 2. 底部虚拟导航栏颜色联动 (Android)
         // @ts-ignore
         if (plus.os && plus.os.name === "Android" && plus.android) {
           // @ts-ignore
@@ -48,7 +64,6 @@ export function syncStatusBarStyle(mode: ThemeMode = themeMode.value) {
           const bottomBgColor = isDark ? "#000000" : "#f2f2f7";
           windowAndroid.setNavigationBarColor(Color.parseColor(bottomBgColor));
 
-          // 联动底部导航栏按键图标颜色 (浅色背景黑图标，深色背景白图标)
           const decorView = windowAndroid.getDecorView();
           let flags = decorView.getSystemUiVisibility();
           // SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR = 16 (Android 8.0+)
@@ -66,7 +81,10 @@ export function syncStatusBarStyle(mode: ThemeMode = themeMode.value) {
     // #endif
 
     try {
-      if (typeof uni !== "undefined" && typeof uni.setNavigationBarColor === "function") {
+      if (
+        typeof uni !== "undefined" &&
+        typeof uni.setNavigationBarColor === "function"
+      ) {
         uni.setNavigationBarColor({
           frontColor,
           backgroundColor: navBgColor,
@@ -77,29 +95,35 @@ export function syncStatusBarStyle(mode: ThemeMode = themeMode.value) {
     }
   };
 
+  clearStatusBarTimers();
   execute();
-  // 二次与三次确认，彻底防止原生页面转场动画结束后的系统默认反向覆盖
-  setTimeout(execute, 80);
-  setTimeout(execute, 260);
+  // 防抖后的二次/三次确认，防止原生转场动画结束覆盖状态栏，且不会因高频 DOM 变更堆积定时器
+  statusBarTimers.push(setTimeout(execute, 80), setTimeout(execute, 260));
 }
 
-export function applyThemeToDom(mode: ThemeMode = themeMode.value) {
-  syncStatusBarStyle(mode);
+export function applyThemeToDom(
+  mode: ThemeMode = themeMode.value,
+  forceStatusBar = false,
+) {
+  syncStatusBarStyle(mode, forceStatusBar);
 
   if (typeof document !== "undefined") {
-    document.documentElement.setAttribute("data-theme", mode);
-    document.documentElement.classList.remove("theme-light", "theme-dark");
-    document.documentElement.classList.add(`theme-${mode}`);
-    document.documentElement.style.colorScheme = mode;
+    const root = document.documentElement;
+    if (root.getAttribute("data-theme") !== mode) {
+      root.setAttribute("data-theme", mode);
+      root.classList.remove("theme-light", "theme-dark");
+      root.classList.add(`theme-${mode}`);
+      root.style.colorScheme = mode;
+    }
 
-    if (document.body) {
+    if (document.body && document.body.getAttribute("data-theme") !== mode) {
       document.body.classList.remove("theme-light", "theme-dark");
       document.body.classList.add(`theme-${mode}`);
       document.body.setAttribute("data-theme", mode);
     }
 
     const appEl = document.querySelector("uni-app");
-    if (appEl) {
+    if (appEl && appEl.getAttribute("data-theme") !== mode) {
       appEl.setAttribute("data-theme", mode);
       appEl.classList.remove("theme-light", "theme-dark");
       appEl.classList.add(`theme-${mode}`);
@@ -118,25 +142,18 @@ export function applyThemeToDom(mode: ThemeMode = themeMode.value) {
   }
 }
 
-// Initial application
-applyThemeToDom(themeMode.value);
+// 启动时一次性应用主题（已移除全局 document.body MutationObserver，消除滚动/渲染期高频原生桥接风暴）
+applyThemeToDom(themeMode.value, true);
 
-// Automatically sync theme when new pages or popups are mounted in DOM
-if (typeof document !== "undefined" && typeof MutationObserver !== "undefined") {
-  const observer = new MutationObserver(() => {
-    applyThemeToDom(themeMode.value);
-  });
-  if (document.body) {
-    observer.observe(document.body, { childList: true, subtree: true });
-  }
-}
-
-// Cross-webview / Cross-page event listener
 try {
   uni.$on("theme-change", (newMode: ThemeMode) => {
-    if (newMode && (newMode === "light" || newMode === "dark") && themeMode.value !== newMode) {
+    if (
+      newMode &&
+      (newMode === "light" || newMode === "dark") &&
+      themeMode.value !== newMode
+    ) {
       themeMode.value = newMode;
-      applyThemeToDom(newMode);
+      applyThemeToDom(newMode, true);
     }
   });
 } catch {
@@ -150,7 +167,7 @@ export function setTheme(mode: ThemeMode) {
   } catch {
     // Ignore storage errors
   }
-  applyThemeToDom(mode);
+  applyThemeToDom(mode, true);
   try {
     uni.$emit("theme-change", mode);
   } catch {
@@ -166,10 +183,11 @@ export function toggleTheme(): ThemeMode {
 
 export function syncThemeFromStorage(): ThemeMode {
   const mode = getInitialTheme();
-  if (themeMode.value !== mode) {
+  const changed = themeMode.value !== mode;
+  if (changed) {
     themeMode.value = mode;
   }
-  applyThemeToDom(mode);
+  applyThemeToDom(mode, true);
   return mode;
 }
 

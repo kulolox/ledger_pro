@@ -148,8 +148,8 @@ import { useTransactions } from "@/stores/transactionStore";
 import { useCategories } from "@/stores/categoryStore";
 import { useTheme, syncThemeFromStorage } from "@/stores/themeStore";
 import { isLoggedIn, getCurrentBookId } from "@/utils/storage";
-import { pullFromServer } from "@/utils/sync";
 import { formatCents } from "@/utils/format";
+import { isSameId } from "@/types/domain";
 import { getMonthlyStatistics, getYearlyStatistics, type MonthlyStats } from "@/api/common";
 
 const { transactions, load } = useTransactions();
@@ -403,24 +403,26 @@ function getMonthStr(): string {
   return `${currentYear.value}-${String(currentMonth.value).padStart(2, "0")}`;
 }
 
+let pageInitialized = false;
+
 async function fetchStats() {
   const bookId = getCurrentBookId();
 
   if (queryMode.value === "month") {
     const monthStr = getMonthStr();
-    await pullFromServer(bookId, monthStr);
-
-    const hasLocalForMonth = transactions.value.some(
+    // 若本地存在当月未同步记录，优先本地即时聚合避免遗漏离线记账
+    const hasUnsyncedLocal = transactions.value.some(
       (tx) =>
-        !tx.deleted &&
-        String(tx.book_id) === String(bookId) &&
-        tx.trans_time.startsWith(monthStr),
+        isSameId(tx.book_id, bookId) &&
+        tx.trans_time.startsWith(monthStr) &&
+        tx.sync_status !== "synced",
     );
-    if (hasLocalForMonth) {
+    if (hasUnsyncedLocal) {
       calcLocalStats(bookId);
       return;
     }
 
+    // 优先直接走服务端覆盖索引 + 版本号缓存的聚合接口（1 次轻量请求，免拉 999 条流水明细）
     try {
       const res = await getMonthlyStatistics({
         book_id: bookId,
@@ -441,7 +443,6 @@ async function fetchStats() {
       calcLocalStats(bookId);
     }
   } else {
-    // 按年查询：优先通过服务端聚合接口获取整年数据
     try {
       const res = await getYearlyStatistics({
         book_id: bookId,
@@ -486,7 +487,7 @@ function calcLocalStats(bookId: string) {
   const all = transactions.value;
   for (const tx of all) {
     if (!tx.trans_time.startsWith(prefix)) continue;
-    if (tx.book_id !== bookId) continue;
+    if (!isSameId(tx.book_id, bookId)) continue;
     if (tx.deleted) continue;
 
     const cid = tx.category_id ?? "0";
@@ -541,7 +542,9 @@ function calcLocalStats(bookId: string) {
 }
 
 watch([currentYear, currentMonth, queryMode], () => {
-  fetchStats();
+  if (pageInitialized) {
+    fetchStats();
+  }
 });
 
 onShow(async () => {
@@ -552,6 +555,7 @@ onShow(async () => {
   }
   load();
   loadCategories();
+  pageInitialized = true;
   await fetchStats();
   await nextTick();
   pageLoading.value = false;

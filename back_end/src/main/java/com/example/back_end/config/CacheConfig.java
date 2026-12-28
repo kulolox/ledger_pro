@@ -1,10 +1,11 @@
 package com.example.back_end.config;
 
 import java.time.Duration;
+import java.util.List;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.cache.CacheManager;
-import org.springframework.cache.concurrent.ConcurrentMapCacheManager;
+import org.springframework.cache.support.SimpleCacheManager;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.data.redis.cache.RedisCacheConfiguration;
@@ -18,18 +19,19 @@ import tools.jackson.databind.ObjectMapper;
 @Slf4j
 public class CacheConfig {
 
+    private static final Duration DEFAULT_TTL = Duration.ofMinutes(30);
+    private static final int IN_MEMORY_MAX_SIZE = 2000;
+
     @Bean
     @ConditionalOnExpression("!'${REDIS_HOST:}'.isEmpty()")
-    public CacheManager redisCacheManager(RedisConnectionFactory connectionFactory) {
-        // 有 Redis：30 分钟 TTL，JacksonSerializer 白名单反序列化
+    public CacheManager redisCacheManager(RedisConnectionFactory connectionFactory, ObjectMapper objectMapper) {
         log.info("缓存使用 Redis 实现");
 
-        ObjectMapper mapper = new ObjectMapper();
         RedisCacheConfiguration config = RedisCacheConfiguration.defaultCacheConfig()
-                .entryTtl(Duration.ofMinutes(30))
+                .entryTtl(DEFAULT_TTL)
                 .serializeKeysWith(RedisSerializationContext.SerializationPair.fromSerializer(RedisSerializer.string()))
-                .serializeValuesWith(
-                        RedisSerializationContext.SerializationPair.fromSerializer(new JacksonSerializer(mapper)));
+                .serializeValuesWith(RedisSerializationContext.SerializationPair.fromSerializer(
+                        new JacksonSerializer(objectMapper)));
         return RedisCacheManager.builder(connectionFactory)
                 .cacheDefaults(config)
                 .build();
@@ -38,8 +40,14 @@ public class CacheConfig {
     @Bean
     @ConditionalOnExpression("'${REDIS_HOST:}'.isEmpty()")
     public CacheManager inMemoryCacheManager() {
-        // 无 Redis：进程内内存缓存（@Cacheable 强依赖 CacheManager，无它应用起不来）
-        log.info("缓存降级为进程内内存实现");
-        return new ConcurrentMapCacheManager("transactions");
+        log.info("缓存降级为有界 TTL 进程内内存实现");
+        SimpleCacheManager manager = new SimpleCacheManager();
+        manager.setCaches(List.of(
+                new BoundedTtlCache("transactions", DEFAULT_TTL, IN_MEMORY_MAX_SIZE),
+                new BoundedTtlCache("statistics", DEFAULT_TTL, IN_MEMORY_MAX_SIZE),
+                new BoundedTtlCache("categories", DEFAULT_TTL, IN_MEMORY_MAX_SIZE),
+                new BoundedTtlCache("accounts", DEFAULT_TTL, IN_MEMORY_MAX_SIZE),
+                new BoundedTtlCache("ownedBooks", DEFAULT_TTL, IN_MEMORY_MAX_SIZE)));
+        return manager;
     }
 }

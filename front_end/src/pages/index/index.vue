@@ -183,6 +183,7 @@ import {
   type LocalTransaction,
 } from "@/stores/transactionStore";
 import { useCategories } from "@/stores/categoryStore";
+import { useBooks } from "@/stores/bookStore";
 import { useTheme, syncThemeFromStorage } from "@/stores/themeStore";
 import {
   isLoggedIn,
@@ -192,10 +193,12 @@ import {
 } from "@/utils/storage";
 import { pullFromServer, scheduleSync } from "@/utils/sync";
 import { formatCents, formatDayHeader, formatWeekday } from "@/utils/format";
-import { getAccountBooks, type UserInfo, type AccountBook } from "@/api/common";
+import { isSameId } from "@/types/domain";
+import type { UserInfo } from "@/api/common";
 
-const { load, delete: removeTx, getByDate } = useTransactions();
+const { transactions, load } = useTransactions();
 const { themeMode } = useTheme();
+const { books, loadBooks } = useBooks();
 
 const { getCategoryName, getCategoryColor, getCategoryIcon, loadCategories } =
   useCategories();
@@ -211,39 +214,41 @@ const pageLoading = ref(true);
 
 const showSidebar = ref(false);
 const userInfo = ref<UserInfo | null>(null);
-const books = ref<AccountBook[]>([]);
 const currentBookId = ref(getCurrentBookId());
 
-// 按日期分组，过滤当前账本和月份，计算每日收入/支出，按日期倒序
+// 单遍遍历过滤当前账本与月份并按日期聚合，消除原 4 遍遍历与跨月冗余扫描
 const dayGroups = computed(() => {
-  const map = getByDate();
-  const result: Array<{
-    date: string;
-    income: number;
-    expense: number;
-    items: LocalTransaction[];
-  }> = [];
-
+  const bookId = currentBookId.value;
   const prefix = `${currentYear.value}-${String(currentMonth.value).padStart(2, "0")}`;
+  const groupMap = new Map<
+    string,
+    { date: string; income: number; expense: number; items: LocalTransaction[] }
+  >();
 
-  for (const [date, group] of map) {
-    if (date.startsWith(prefix)) {
-      const filtered = group.items.filter(
-        (t) => String(t.book_id) === String(currentBookId.value),
-      );
-      if (filtered.length === 0) continue;
-      const income = filtered
-        .filter((t) => t.type === 1)
-        .reduce((s, t) => s + t.amount, 0);
-      const expense = filtered
-        .filter((t) => t.type === 0)
-        .reduce((s, t) => s + t.amount, 0);
-      result.push({ date, income, expense, items: filtered });
+  const list = transactions.value;
+  for (let i = 0; i < list.length; i++) {
+    const tx = list[i];
+    if (tx.deleted === 1) continue;
+    if (!isSameId(tx.book_id, bookId)) continue;
+    if (!tx.trans_time || !tx.trans_time.startsWith(prefix)) continue;
+
+    const dateKey = tx.trans_time.substring(0, 10);
+    let group = groupMap.get(dateKey);
+    if (!group) {
+      group = { date: dateKey, income: 0, expense: 0, items: [] };
+      groupMap.set(dateKey, group);
+    }
+    group.items.push(tx);
+    if (tx.type === 1) {
+      group.income += tx.amount;
+    } else if (tx.type === 0) {
+      group.expense += tx.amount;
     }
   }
 
-  result.sort((a, b) => b.date.localeCompare(a.date));
-  return result;
+  return Array.from(groupMap.values()).sort((a, b) =>
+    b.date.localeCompare(a.date),
+  );
 });
 
 // 收入
@@ -257,16 +262,11 @@ const monthExpense = computed(() =>
 // 结余
 const monthBalance = computed(() => monthIncome.value - monthExpense.value);
 
-// 切换月份时拉取对应月份账单
-function onMonthChange({ year, month }: { year: number; month: number }) {
-  if (currentBookId.value) {
-    const mStr = `${year}-${String(month).padStart(2, "0")}`;
-    pullFromServer(currentBookId.value, mStr);
-  }
-}
+// MonthSelector v-model 变更已由下方 watch 统一触发 pullFromServer，避免重复请求
+function onMonthChange() {}
 
 watch([currentYear, currentMonth, currentBookId], ([y, m, b]) => {
-  if (b) {
+  if (b && pageReady) {
     const mStr = `${y}-${String(m).padStart(2, "0")}`;
     pullFromServer(b, mStr);
   }
@@ -297,16 +297,6 @@ function onSelectTx(tx: LocalTransaction) {
   detailVisible.value = true;
 }
 
-// 格式化详情弹窗中的交易时间（YYYY.MM.dd HH:mm）
-function formatDetailTime(transTime?: string): string {
-  if (!transTime) return "-";
-  const normalized = transTime.replace("T", " ").trim();
-  const [datePart, timePart] = normalized.split(" ");
-  const formattedDate = (datePart || "").replace(/-/g, ".");
-  if (!timePart) return formattedDate;
-  return `${formattedDate} ${timePart.slice(0, 5)}`;
-}
-
 // 从详情弹窗打开记一笔修改
 function onEditFromDetail(tx?: any) {
   const target = tx || selectedTx.value;
@@ -334,7 +324,7 @@ function onEditorSaved() {
   editingTx.value = null;
 }
 
-// 切换当前账本
+// 切换当前账本（currentBookId 变更自动触发 watch 按当前选中年月拉取，无需重复拉取）
 function onSwitchBook(bookId: string | number) {
   const idStr = String(bookId);
   currentBookId.value = idStr;
@@ -342,7 +332,6 @@ function onSwitchBook(bookId: string | number) {
   showSidebar.value = false;
   load();
   scheduleSync(idStr);
-  pullFromServer(idStr);
 }
 
 // 跳转到统计页面（携带当前选中的年月）
@@ -372,7 +361,7 @@ function loadMore() {}
 
 let pageReady = false;
 
-// 页面显示时初始化数据、加载交易列表
+// 页面显示时先渲染本地缓存（零网络阻塞），再并行刷新分类/账本/当月数据
 onShow(async () => {
   syncThemeFromStorage();
   if (!isLoggedIn()) {
@@ -382,35 +371,35 @@ onShow(async () => {
 
   userInfo.value = getUserInfo();
   currentBookId.value = getCurrentBookId();
-
-  if (!pageReady) {
-    pageReady = true;
-    loadCategories();
-    try {
-      books.value = await getAccountBooks();
-    } catch {
-      books.value = [];
-    }
-    scheduleSync(currentBookId.value);
-  }
-
-  // 账本合法性自愈纠偏：无论何时（包括从二级页返回），确保 currentBookId 一定存在于用户的有效账本中
-  if (books.value.length > 0) {
-    const matched = books.value.find(
-      (b) => String(b.id) === String(currentBookId.value),
-    );
-    if (!matched) {
-      currentBookId.value = String(books.value[0].id);
-      setCurrentBookId(currentBookId.value);
-    }
-  }
-
   load();
-  const mStr = `${currentYear.value}-${String(currentMonth.value).padStart(2, "0")}`;
-  pullFromServer(currentBookId.value, mStr);
 
   await nextTick();
   pageLoading.value = false;
+
+  const isFirstShow = !pageReady;
+  pageReady = true;
+
+  if (isFirstShow) {
+    loadCategories();
+    scheduleSync(currentBookId.value);
+  }
+
+  const loadedBooks = await loadBooks();
+  let bookChanged = false;
+  if (loadedBooks.length > 0) {
+    const matched = loadedBooks.find((b) => isSameId(b.id, currentBookId.value));
+    if (!matched) {
+      currentBookId.value = String(loadedBooks[0].id);
+      setCurrentBookId(currentBookId.value);
+      bookChanged = true;
+    }
+  }
+
+  // 若上面已通过 currentBookId 变更触发 watch，则无需再手动重复拉取
+  if (!bookChanged && currentBookId.value) {
+    const mStr = `${currentYear.value}-${String(currentMonth.value).padStart(2, "0")}`;
+    pullFromServer(currentBookId.value, mStr);
+  }
 });
 </script>
 
@@ -760,131 +749,6 @@ onShow(async () => {
   &:active {
     transform: scale(0.92);
     background: var(--color-primary-hover);
-  }
-}
-
-.tx-detail-sheet {
-  background: var(--bg-secondary);
-  border-top: 1rpx solid var(--border-subtle);
-  border-radius: 44rpx 44rpx 0 0;
-  padding: 0 32rpx calc(36rpx + var(--safe-area-bottom, 0px));
-  box-shadow: 0 -16rpx 60rpx rgba(0, 0, 0, 0.12);
-  transition: background-color 0.2s var(--spring-default);
-}
-
-.sheet-grabber {
-  width: 68rpx;
-  height: 8rpx;
-  border-radius: 999rpx;
-  background: var(--color-handle);
-  margin: 18rpx auto 6rpx;
-  opacity: 0.85;
-}
-
-.detail-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 12rpx 4rpx 24rpx;
-
-  .detail-title {
-    font-size: 30rpx;
-    font-weight: 600;
-    color: var(--text-primary);
-    letter-spacing: -0.3rpx;
-  }
-}
-
-.detail-actions {
-  display: flex;
-  align-items: center;
-  gap: 16rpx;
-
-  .detail-btn {
-    height: 54rpx;
-    padding: 0 26rpx;
-    border-radius: 999rpx;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    font-size: 24rpx;
-    font-weight: 500;
-    cursor: pointer;
-    transition:
-      transform 0.15s var(--spring-default),
-      opacity 0.15s;
-
-    &:active {
-      transform: scale(0.95);
-      opacity: 0.8;
-    }
-  }
-
-  .detail-delete-btn {
-    background: var(--color-expense-bg);
-    color: var(--color-expense);
-  }
-
-  .detail-edit-btn {
-    background: var(--color-primary-subtle);
-    color: var(--color-primary);
-  }
-}
-
-.detail-info-card {
-  background: var(--bg-input-filled);
-  border: 1rpx solid var(--border-subtle);
-  border-radius: 24rpx;
-  padding: 4rpx 32rpx;
-}
-
-.detail-row {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 32rpx;
-  padding: 28rpx 0;
-  border-bottom: 1rpx solid var(--border-subtle);
-
-  &:last-child {
-    border-bottom: none;
-  }
-
-  .detail-label {
-    font-size: 28rpx;
-    color: var(--text-tertiary);
-    flex-shrink: 0;
-  }
-
-  .detail-value {
-    font-size: 30rpx;
-    font-weight: 500;
-    color: var(--text-primary);
-    text-align: right;
-    word-break: break-all;
-    line-height: 1.4;
-
-    &.tabular {
-      font-variant-numeric: tabular-nums;
-    }
-
-    &.amount-val {
-      font-weight: 600;
-
-      &.expense {
-        color: var(--color-expense);
-      }
-      &.income {
-        color: var(--color-income);
-      }
-      &.transfer {
-        color: var(--color-primary);
-      }
-    }
-
-    &.remark-val {
-      color: var(--text-primary);
-    }
   }
 }
 </style>

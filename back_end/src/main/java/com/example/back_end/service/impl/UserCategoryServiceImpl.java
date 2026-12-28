@@ -4,23 +4,28 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.example.back_end.common.BizException;
+import com.example.back_end.dto.cache.CachedWrappers;
 import com.example.back_end.dto.request.CategoryRequest;
 import com.example.back_end.dto.response.CategoryResponse;
-import com.example.back_end.entity.AccountBook;
 import com.example.back_end.entity.Category;
 import com.example.back_end.entity.Transaction;
 import com.example.back_end.entity.UserCategory;
-import com.example.back_end.mapper.AccountBookMapper;
 import com.example.back_end.mapper.CategoryMapper;
 import com.example.back_end.mapper.TransactionMapper;
 import com.example.back_end.mapper.UserCategoryMapper;
+import com.example.back_end.service.BookCacheVersionService;
+import com.example.back_end.service.BookOwnershipGuard;
 import com.example.back_end.service.IUserCategoryService;
 import com.example.back_end.utils.AuthUtils;
+import com.example.back_end.utils.SafeCacheOps;
 import com.example.back_end.utils.SanitizeUtils;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.ReentrantLock;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.cache.Cache;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.cache.CacheManager;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -30,32 +35,49 @@ import org.springframework.transaction.annotation.Transactional;
 public class UserCategoryServiceImpl extends ServiceImpl<UserCategoryMapper, UserCategory>
         implements IUserCategoryService {
 
+    public static final String CACHE_NAME = "categories";
+
+    // 使用 ReentrantLock 替代 String.intern() 锁，避免污染常量池及阻塞 Java 21 虚拟线程
+    private final ConcurrentHashMap<Long, ReentrantLock> initLocks = new ConcurrentHashMap<>();
+
     private final CategoryMapper categoryMapper;
     private final TransactionMapper transactionMapper;
-    private final AccountBookMapper accountBookMapper;
+    private final BookOwnershipGuard bookOwnershipGuard;
+    private final BookCacheVersionService cacheVersionService;
     private final CacheManager cacheManager;
 
+    @Autowired
     public UserCategoryServiceImpl(
             CategoryMapper categoryMapper,
             TransactionMapper transactionMapper,
-            AccountBookMapper accountBookMapper,
-            CacheManager cacheManager) {
+            BookOwnershipGuard bookOwnershipGuard,
+            BookCacheVersionService cacheVersionService,
+            @Autowired(required = false) CacheManager cacheManager) {
         this.categoryMapper = categoryMapper;
         this.transactionMapper = transactionMapper;
-        this.accountBookMapper = accountBookMapper;
+        this.bookOwnershipGuard = bookOwnershipGuard;
+        this.cacheVersionService = cacheVersionService;
         this.cacheManager = cacheManager;
     }
 
+    @Override
     public List<CategoryResponse> listAll() {
         Long userId = AuthUtils.getCurrentUserId();
+        CachedWrappers.CategoryList cached =
+                SafeCacheOps.get(cacheManager, CACHE_NAME, userId, CachedWrappers.CategoryList.class);
+        if (cached != null && cached.items() != null) {
+            return cached.items();
+        }
+
         List<UserCategory> list = lambdaQuery()
                 .eq(UserCategory::getUserId, userId)
                 .orderByAsc(UserCategory::getSortOrder)
                 .list();
 
-        // 用户首次访问分类时懒初始化：仅对当前 userId 细粒度同步，防止全局串行阻塞
         if (list.isEmpty()) {
-            synchronized (("init-user-cat-" + userId).intern()) {
+            ReentrantLock lock = initLocks.computeIfAbsent(userId, k -> new ReentrantLock());
+            lock.lock();
+            try {
                 list = lambdaQuery()
                         .eq(UserCategory::getUserId, userId)
                         .orderByAsc(UserCategory::getSortOrder)
@@ -67,12 +89,21 @@ public class UserCategoryServiceImpl extends ServiceImpl<UserCategoryMapper, Use
                             .orderByAsc(UserCategory::getSortOrder)
                             .list();
                 }
+            } finally {
+                lock.unlock();
+                initLocks.remove(userId, lock);
             }
         }
 
-        return list.stream().map(CategoryResponse::from).toList();
+        List<CategoryResponse> result =
+                list.stream().map(CategoryResponse::from).toList();
+        if (!result.isEmpty()) {
+            SafeCacheOps.put(cacheManager, CACHE_NAME, userId, new CachedWrappers.CategoryList(result));
+        }
+        return result;
     }
 
+    @Override
     @Transactional
     public CategoryResponse create(CategoryRequest req) {
         if (req.name() == null || req.name().isBlank()) {
@@ -113,10 +144,12 @@ public class UserCategoryServiceImpl extends ServiceImpl<UserCategoryMapper, Use
         uc.setVisible(1);
         uc.setSortOrder(nextSortOrder(userId, req.type()));
         save(uc);
+        evictCategoryCache(userId);
         log.info("创建自定义分类 userId={} name={}", userId, cleanName);
         return CategoryResponse.from(uc);
     }
 
+    @Override
     @Transactional
     public CategoryResponse update(Long id, CategoryRequest req) {
         Long userId = AuthUtils.getCurrentUserId();
@@ -152,6 +185,7 @@ public class UserCategoryServiceImpl extends ServiceImpl<UserCategoryMapper, Use
         if (req.visible() != null) uc.setVisible(req.visible());
         if (req.sort_order() != null) uc.setSortOrder(req.sort_order());
         updateById(uc);
+        evictCategoryCache(userId);
         log.info("更新分类 userId={} categoryId={}", userId, id);
         return CategoryResponse.from(uc);
     }
@@ -163,13 +197,13 @@ public class UserCategoryServiceImpl extends ServiceImpl<UserCategoryMapper, Use
         if (uc == null || !uc.getUserId().equals(userId)) {
             throw new BizException("无权操作该分类");
         }
-        List<Long> bookIds = getOwnedBookIds(userId);
+        Set<Long> bookIds = bookOwnershipGuard.getOwnedBookIds(userId);
         if (bookIds.isEmpty()) {
             return 0L;
         }
         return transactionMapper.selectCount(new LambdaQueryWrapper<Transaction>()
-                .eq(Transaction::getCategoryId, id)
-                .in(Transaction::getBookId, bookIds));
+                .in(Transaction::getBookId, bookIds)
+                .eq(Transaction::getCategoryId, id));
     }
 
     @Override
@@ -190,19 +224,19 @@ public class UserCategoryServiceImpl extends ServiceImpl<UserCategoryMapper, Use
             throw new BizException("系统分类不可删除");
         }
 
-        List<Long> bookIds = getOwnedBookIds(userId);
+        Set<Long> bookIds = bookOwnershipGuard.getOwnedBookIds(userId);
         long txCount = bookIds.isEmpty()
                 ? 0L
                 : transactionMapper.selectCount(new LambdaQueryWrapper<Transaction>()
-                        .eq(Transaction::getCategoryId, id)
-                        .in(Transaction::getBookId, bookIds));
+                        .in(Transaction::getBookId, bookIds)
+                        .eq(Transaction::getCategoryId, id));
 
         if (txCount > 0) {
             if (Boolean.TRUE.equals(deleteTransactions)) {
                 transactionMapper.delete(new LambdaQueryWrapper<Transaction>()
-                        .eq(Transaction::getCategoryId, id)
-                        .in(Transaction::getBookId, bookIds));
-                evictAllTransactionCache();
+                        .in(Transaction::getBookId, bookIds)
+                        .eq(Transaction::getCategoryId, id));
+                cacheVersionService.bumpAll(userId, bookIds);
                 log.info("删除分类连同账单 userId={} categoryId={} txCount={}", userId, id, txCount);
             } else if (targetCategoryId != null) {
                 if (targetCategoryId.equals(id)) {
@@ -210,7 +244,6 @@ public class UserCategoryServiceImpl extends ServiceImpl<UserCategoryMapper, Use
                 }
                 UserCategory targetUc = getById(targetCategoryId);
                 if (targetUc == null || !targetUc.getUserId().equals(userId)) {
-                    // 兼容前端传入的系统预设模板分类 ID (source_id) 或通过 id 双向检索
                     targetUc = lambdaQuery()
                             .eq(UserCategory::getUserId, userId)
                             .and(w -> w.eq(UserCategory::getSourceId, targetCategoryId)
@@ -235,9 +268,9 @@ public class UserCategoryServiceImpl extends ServiceImpl<UserCategoryMapper, Use
                 transactionMapper.update(
                         updateEntity,
                         new LambdaUpdateWrapper<Transaction>()
-                                .eq(Transaction::getCategoryId, id)
-                                .in(Transaction::getBookId, bookIds));
-                evictAllTransactionCache();
+                                .in(Transaction::getBookId, bookIds)
+                                .eq(Transaction::getCategoryId, id));
+                cacheVersionService.bumpAll(userId, bookIds);
                 log.info(
                         "删除分类并迁移账单 userId={} categoryId={} targetCategoryId={} txCount={}",
                         userId,
@@ -250,43 +283,27 @@ public class UserCategoryServiceImpl extends ServiceImpl<UserCategoryMapper, Use
         }
 
         removeById(id);
+        evictCategoryCache(userId);
         log.info("删除分类 userId={} categoryId={}", userId, id);
     }
 
+    @Override
     @Transactional
     public void reorder(List<Long> ids) {
         if (ids == null || ids.isEmpty()) return;
         Long userId = AuthUtils.getCurrentUserId();
-        for (int i = 0; i < ids.size(); i++) {
-            lambdaUpdate()
-                    .eq(UserCategory::getId, ids.get(i))
-                    .eq(UserCategory::getUserId, userId)
-                    .set(UserCategory::getSortOrder, i + 1)
-                    .update();
-        }
+        // 单条 CASE WHEN SQL 批量更新排序，将 N 次串行 UPDATE 压缩为 1 次往返
+        baseMapper.batchUpdateSortOrder(userId, ids);
+        evictCategoryCache(userId);
     }
 
-    private List<Long> getOwnedBookIds(Long userId) {
-        return accountBookMapper
-                .selectList(new LambdaQueryWrapper<AccountBook>().eq(AccountBook::getOwnerId, userId))
-                .stream()
-                .map(AccountBook::getId)
-                .toList();
+    private void evictCategoryCache(Long userId) {
+        SafeCacheOps.evict(cacheManager, CACHE_NAME, userId);
     }
 
-    private void evictAllTransactionCache() {
-        if (cacheManager != null) {
-            Cache cache = cacheManager.getCache("transactions");
-            if (cache != null) {
-                cache.clear();
-            }
-        }
-    }
-
-    // 从 category 模板表复制系统分类到该用户的 user_category，source 数据由 DataInitializer 启动时种入
     private void initForUser(Long userId) {
         List<Category> templates = categoryMapper.selectList(null);
-        List<UserCategory> list = new ArrayList<>();
+        List<UserCategory> list = new ArrayList<>(templates.size());
         for (Category t : templates) {
             UserCategory uc = new UserCategory();
             uc.setUserId(userId);
@@ -303,7 +320,6 @@ public class UserCategoryServiceImpl extends ServiceImpl<UserCategoryMapper, Use
         saveBatch(list);
     }
 
-    // 获取分类排序下一个序号
     private int nextSortOrder(Long userId, Integer type) {
         UserCategory last = lambdaQuery()
                 .eq(UserCategory::getUserId, userId)

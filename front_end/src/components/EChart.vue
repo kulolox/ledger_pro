@@ -51,10 +51,10 @@ watch(
       chart.setOption(opts, true);
     }
   },
-  { deep: true },
 );
 
 onBeforeUnmount(() => {
+  chart?.dispose?.();
   chart = null;
 });
 </script>

@@ -22,6 +22,8 @@ import com.example.back_end.service.impl.AuthServiceImpl;
 import com.example.back_end.service.impl.MailService;
 import com.example.back_end.utils.JwtUtils;
 import com.example.back_end.utils.RsaUtils;
+import io.jsonwebtoken.Claims;
+import io.jsonwebtoken.Jwts;
 import java.time.LocalDateTime;
 import java.util.Date;
 import org.junit.jupiter.api.BeforeEach;
@@ -271,13 +273,15 @@ class AuthServiceImplTest {
     }
 
     @Test
-    @DisplayName("logout: access_token 和 refresh_token 均加入黑名单")
+    @DisplayName("logout: access_token 和 refresh_token 均加入黑名单（单次解析）")
     void logout_validTokens_blacklisted() {
-        when(jwtUtils.validateToken("validAccess")).thenReturn(true);
-        when(jwtUtils.validateRefreshToken("validRefresh")).thenReturn(true);
         Date future = new Date(System.currentTimeMillis() + 60000);
-        when(jwtUtils.getExpiration("validAccess")).thenReturn(future);
-        when(jwtUtils.getExpiration("validRefresh")).thenReturn(future);
+        Claims accessClaims =
+                Jwts.claims().expiration(future).add("type", "access").build();
+        Claims refreshClaims =
+                Jwts.claims().expiration(future).add("type", "refresh").build();
+        when(jwtUtils.parseClaimsIfValid("validAccess")).thenReturn(accessClaims);
+        when(jwtUtils.parseRefreshClaimsIfValid("validRefresh")).thenReturn(refreshClaims);
 
         service.logout("validAccess", "validRefresh");
 
@@ -351,7 +355,9 @@ class AuthServiceImplTest {
     @Test
     @DisplayName("refresh: refresh_token被拉黑时拒绝刷新")
     void refresh_blacklistedToken_throws401() {
-        when(jwtUtils.validateRefreshToken("blacklistedToken")).thenReturn(true);
+        Claims refreshClaims =
+                Jwts.claims().subject("user@test.com").add("userId", 12L).build();
+        when(jwtUtils.parseRefreshClaimsIfValid("blacklistedToken")).thenReturn(refreshClaims);
         when(tokenBlacklistService.isBlacklisted("blacklistedToken")).thenReturn(true);
 
         BizException ex = assertThrows(BizException.class, () -> service.refresh("blacklistedToken"));
@@ -360,12 +366,12 @@ class AuthServiceImplTest {
     }
 
     @Test
-    @DisplayName("refresh: 成功换发新 Token 对")
+    @DisplayName("refresh: 成功换发新 Token 对（单次 JWT 解析）")
     void refresh_success() {
-        when(jwtUtils.validateRefreshToken("validRefreshToken")).thenReturn(true);
+        Claims refreshClaims =
+                Jwts.claims().subject("user12@test.com").add("userId", 12L).build();
+        when(jwtUtils.parseRefreshClaimsIfValid("validRefreshToken")).thenReturn(refreshClaims);
         when(tokenBlacklistService.isBlacklisted("validRefreshToken")).thenReturn(false);
-        when(jwtUtils.getUserIdFromToken("validRefreshToken")).thenReturn(12L);
-        when(jwtUtils.getEmailFromToken("validRefreshToken")).thenReturn("user12@test.com");
 
         User user = new User();
         user.setId(12L);

@@ -231,8 +231,13 @@ const handleRegister = async () => {
     setTimeout(() => {
       uni.reLaunch({ url: "/pages/index/index" });
     }, 500);
-  } catch (e) {
+  } catch (e: any) {
     console.error("注册失败:", e);
+    uni.showToast({
+      title: e?.message || "注册失败，请稍后重试",
+      icon: "none",
+      duration: 3000,
+    });
   } finally {
     loading.value = false;
   }

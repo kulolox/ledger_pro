@@ -186,6 +186,11 @@ class ArchitectureGuardTest {
                         .find()) {
                     violations.add(file.getFileName() + ": 严禁使用 @CacheEvict(allEntries = true) 误伤全局租户缓存");
                 }
+                if (Pattern.compile("\\bcache\\.clear\\s*\\(\\s*\\)")
+                        .matcher(source)
+                        .find()) {
+                    violations.add(file.getFileName() + ": 严禁调用 cache.clear() 清空全局租户缓存，请改用按账本版本号失效");
+                }
                 if (Pattern.compile("categoryMapper\\.(insert|update|delete)")
                         .matcher(source)
                         .find()) {
@@ -232,10 +237,14 @@ class ArchitectureGuardTest {
         String txBody = txTable.group(1);
 
         assertTrue(
-                txBody.contains("(`book_id`, `deleted`, `trans_time`)"),
-                "transaction 缺少 (book_id, deleted, trans_time) 复合索引");
+                txBody.contains("(`book_id`, `deleted`, `trans_time`"),
+                "transaction 缺少以 (book_id, deleted, trans_time) 为前缀的复合/覆盖索引");
         assertTrue(txBody.contains("(`account_id`)"), "transaction 缺少 account_id 索引");
-        assertTrue(txBody.contains("(`category_id`)"), "transaction 缺少 category_id 索引");
+        assertTrue(
+                txBody.contains("(`category_id`)")
+                        || txBody.contains("(`category_id`, `book_id`, `deleted`)")
+                        || txBody.contains("(`book_id`, `deleted`, `category_id`)"),
+                "transaction 缺少 category_id 索引");
 
         Matcher keyMatcher = Pattern.compile("^\\s*(?:PRIMARY\\s+KEY|UNIQUE\\s+KEY|KEY)\\b", Pattern.MULTILINE)
                 .matcher(txBody);

@@ -289,6 +289,49 @@ describe("sync.ts unit tests", () => {
     expect(saved[0].sync_status).toBe("failed");
   });
 
+  it("pushPending: batch updates 20 modified records with 1 PUT and 1 storage write (O(N) instead of O(K*N))", async () => {
+    const items: LocalTransaction[] = Array.from({ length: 20 }, (_, i) => ({
+      id: String(1000 + i),
+      server_id: String(1000 + i),
+      book_id: "100",
+      type: 0,
+      amount: 1000 + i,
+      account_id: "1",
+      trans_time: "2026-07-23 12:00:00",
+      sync_status: "pending",
+      deleted: 0,
+      created_at: "2026-07-23T12:00:00Z",
+      updated_at: "2026-07-23T12:00:00Z",
+    }));
+    storageData[STORAGE_KEY] = JSON.stringify(items);
+
+    const requestSpy = vi.mocked(uni.request);
+    requestSpy.mockClear();
+    const setStorageSpy = vi.mocked(uni.setStorageSync);
+    setStorageSpy.mockClear();
+
+    requestSpy.mockImplementation(({ url, method, success }: any) => {
+      expect(url).toContain("/api/v1/transactions/batch");
+      expect(method).toBe("PUT");
+      success({
+        statusCode: 200,
+        data: { code: 0, data: { count: 20, list: [], notFoundIds: [] } },
+      });
+    });
+
+    const res = await pushPending();
+    expect(res.success).toBe(20);
+    expect(res.fail).toBe(0);
+    // 20 条离线修改仅发起 1 次批量 PUT（非 20 次串行 PUT）
+    expect(requestSpy).toHaveBeenCalledTimes(1);
+    // local_transactions 仅写入 1 次（非循环内 20 次全量序列化）
+    const txWrites = setStorageSpy.mock.calls.filter(([k]) => k === STORAGE_KEY);
+    expect(txWrites.length).toBe(1);
+
+    const saved = JSON.parse(storageData[STORAGE_KEY]) as LocalTransaction[];
+    expect(saved.every((t) => t.sync_status === "synced")).toBe(true);
+  });
+
   it("runSyncCycle: completes cycle without throwing", async () => {
     storageData[STORAGE_KEY] = JSON.stringify([]);
 

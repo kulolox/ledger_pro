@@ -64,6 +64,19 @@ class DbTokenBlacklistServiceTest {
     }
 
     @Test
+    @DisplayName("isBlacklisted: 预热后走内存 O(1) 零查库命中与未命中")
+    void isBlacklisted_usesInMemoryCacheAfterHydration() {
+        when(mapper.selectList(any(LambdaQueryWrapper.class))).thenReturn(java.util.List.of());
+        service.hydrateFromDatabase();
+
+        assertFalse(service.isBlacklisted("clean-token"));
+        service.blacklist("revoked-token", 3600);
+        assertTrue(service.isBlacklisted("revoked-token"));
+
+        verify(mapper, never()).selectCount(any(LambdaQueryWrapper.class));
+    }
+
+    @Test
     @DisplayName("cleanExpiredTokens: 执行过期黑名单记录清理")
     void cleanExpiredTokens_success() {
         when(mapper.delete(any(LambdaQueryWrapper.class))).thenReturn(5);

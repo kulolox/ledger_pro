@@ -29,9 +29,8 @@ public class RedisVerificationCodeService implements IVerificationCodeService {
     public boolean verifyAndInvalidateCaptcha(String captchaKey, String code) {
         if (captchaKey == null || code == null) return false;
         String key = CAPTCHA_PREFIX + captchaKey;
-        String cachedCode = redis.opsForValue().get(key);
-        // 一次性核销，无论比对成功与否立即删除该 key 防爆破
-        redis.delete(key);
+        // 原子 GETDEL：1 次 RTT 完成读取并一次性核销，防并发重放与爆破
+        String cachedCode = redis.opsForValue().getAndDelete(key);
         return cachedCode != null && cachedCode.equalsIgnoreCase(code.trim());
     }
 

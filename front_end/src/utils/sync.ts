@@ -1,15 +1,18 @@
 import {
-  loadTransactions,
+  hydrateTransactions,
   type LocalTransaction,
 } from "@/stores/transactionStore";
-import { getToken, getScopedItem, setScopedItem } from "@/utils/storage";
-import { tryRefreshToken } from "@/utils/request";
+import { getScopedItem, setScopedItem } from "@/utils/storage";
+import request from "@/utils/request";
+import { isSameId } from "@/types/domain";
 import { MAX_AMOUNT_CENTS } from "./format";
 
 const STORAGE_KEY = "local_transactions";
 // 自动同步间隔：30分钟
 const SYNC_INTERVAL = 30 * 60 * 1000;
 const SYNC_LAST_KEY = "sync_last_at";
+const UPDATE_FALLBACK_CONCURRENCY = 5;
+
 function currentMonth(): string {
   const now = new Date();
   return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
@@ -21,7 +24,6 @@ let networkChangeHandler: ((res: any) => void) | null = null;
 let syncing = false;
 const pullPromises = new Map<string, Promise<number>>();
 
-// 直接从 scoped storage 读取，避免与 store 的响应式引用混淆
 function getLocalTransactions(): LocalTransaction[] {
   try {
     const list = getScopedItem<LocalTransaction[]>(STORAGE_KEY, []);
@@ -31,100 +33,97 @@ function getLocalTransactions(): LocalTransaction[] {
   }
 }
 
-function setLocalTransactions(list: LocalTransaction[]) {
+function commitLocalTransactions(list: LocalTransaction[]) {
   setScopedItem(STORAGE_KEY, list);
-}
-
-function getLastSyncTime(): string {
-  return getScopedItem<string>(SYNC_LAST_KEY) || "";
+  hydrateTransactions(list);
 }
 
 function setLastSyncTime() {
   setScopedItem(SYNC_LAST_KEY, new Date().toISOString());
 }
 
-// 静默请求：不显示 loading，不弹 toast，用于后台同步
-async function silentRequest<T = any>(
-  options: {
-    url: string;
-    method?: "GET" | "POST" | "PUT";
-    data?: Record<string, any>;
-  },
-  retry = false,
-): Promise<T> {
-  const token = getToken();
-  const baseURL = import.meta.env?.VITE_API_BASE_URL || "";
-
-  try {
-    return await new Promise<T>((resolve, reject) => {
-      uni.request({
-        url: baseURL + options.url,
-        method: options.method || "GET",
-        data: options.data,
-        header: {
-          "Content-Type": "application/json",
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
-        success(res) {
-          const { statusCode, data } = res as any;
-          if (statusCode >= 200 && statusCode < 300) {
-            if (data.code === 0 || data.code === 200) {
-              resolve(data.data ?? data);
-            } else {
-              reject(new Error(data.message || "业务错误"));
-            }
-          } else {
-            const err = new Error(`HTTP ${statusCode}`) as Error & { statusCode: number };
-            err.statusCode = statusCode;
-            reject(err);
-          }
-        },
-        fail(err) {
-          reject(err);
-        },
-      });
-    });
-  } catch (error: any) {
-    const is401 = error?.statusCode === 401 || error?.code === 401 || error?.message?.includes("401");
-    if (is401 && !retry) {
-      const refreshed = await tryRefreshToken();
-      if (refreshed) {
-        return silentRequest<T>(options, true);
-      }
-    }
-    throw error;
-  }
+function toPayload(tx: LocalTransaction) {
+  return {
+    book_id: tx.book_id,
+    type: tx.type,
+    amount: tx.amount,
+    account_id: tx.account_id,
+    to_account_id: tx.to_account_id,
+    category_id: tx.category_id,
+    remark: tx.remark,
+    trans_time: tx.trans_time,
+  };
 }
 
-// 将本地 pending 或 failed 状态且未删除的记录批量推送到服务端，成功则标记为已同步
-export async function pushPending(): Promise<{ success: number; fail: number; error?: string }> {
-  const localList = getLocalTransactions();
-  // 1. 清理本地未上报却已被标记删除的历史无效数据（无需且不能上报）
-  const sanitizedList = localList.filter((t) => !(t.deleted === 1 && !t.server_id));
-  if (sanitizedList.length !== localList.length) {
-    setLocalTransactions(sanitizedList);
-  }
+function silentRequest<T = any>(options: {
+  url: string;
+  method?: "GET" | "POST" | "PUT";
+  data?: Record<string, any>;
+}): Promise<T> {
+  return request.request<T>({
+    url: options.url,
+    method: options.method || "GET",
+    data: options.data,
+    header: { "Content-Type": "application/json" },
+    silent: true,
+  });
+}
 
-  // 待推送列表：包含 pending 和先前网络原因 failed 的记录，允许重新尝试推送
-  const pending = sanitizedList.filter(
-    (t) => (t.sync_status === "pending" || t.sync_status === "failed") && t.deleted !== 1,
+async function runWithConcurrency<T>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T) => Promise<void>,
+) {
+  let cursor = 0;
+  const runners = Array.from(
+    { length: Math.min(concurrency, items.length) },
+    async () => {
+      while (cursor < items.length) {
+        const current = items[cursor++];
+        await worker(current);
+      }
+    },
   );
-  if (pending.length === 0) return { success: 0, fail: 0 };
+  await Promise.all(runners);
+}
+
+// 将本地 pending 或 failed 状态且未删除的记录批量推送到服务端（内存合并变更后仅 1 次落盘）
+export async function pushPending(): Promise<{
+  success: number;
+  fail: number;
+  error?: string;
+}> {
+  const localList = getLocalTransactions();
+  // 1. 清理本地未上报却已被标记删除的历史无效数据
+  const sanitizedList = localList.filter(
+    (t) => !(t.deleted === 1 && !t.server_id),
+  );
+  let dirty = sanitizedList.length !== localList.length;
+
+  const pending = sanitizedList.filter(
+    (t) =>
+      (t.sync_status === "pending" || t.sync_status === "failed") &&
+      t.deleted !== 1,
+  );
+  if (pending.length === 0) {
+    if (dirty) commitLocalTransactions(sanitizedList);
+    return { success: 0, fail: 0 };
+  }
 
   let success = 0;
   let fail = 0;
   let lastError = "";
 
-  // 1. 过滤本地非法/超限记录（如金额超过 2000 万元或 <=0）
+  // 在内存中按 id 聚合状态补丁，最后统一 1 次 O(N) 合并落盘，彻底消除 O(K*N) 序列化
+  const patches = new Map<string, Partial<LocalTransaction>>();
+
   const invalidItems = pending.filter(
     (t) => !t.amount || t.amount <= 0 || t.amount > MAX_AMOUNT_CENTS,
   );
   if (invalidItems.length > 0) {
-    const invalidIds = new Set(invalidItems.map((t) => t.id));
-    const updated = getLocalTransactions().map((t) =>
-      invalidIds.has(t.id) ? { ...t, sync_status: "failed" as const } : t,
-    );
-    setLocalTransactions(updated);
+    for (const item of invalidItems) {
+      patches.set(item.id, { sync_status: "failed" });
+    }
     fail += invalidItems.length;
     lastError = "存在单笔金额超过 2000 万元或无效的记录，无法同步";
   }
@@ -135,127 +134,165 @@ export async function pushPending(): Promise<{ success: number; fail: number; er
   const newItems = validPending.filter((t) => !t.server_id);
   const updateItems = validPending.filter((t) => t.server_id);
 
-  // 新增：批量 POST
+  // 1. 新增：批量 POST（N -> 1 次请求）
   if (newItems.length > 0) {
-    const items = newItems.map((tx) => ({
-      book_id: tx.book_id,
-      type: tx.type,
-      amount: tx.amount,
-      account_id: tx.account_id,
-      to_account_id: tx.to_account_id,
-      category_id: tx.category_id,
-      remark: tx.remark,
-      trans_time: tx.trans_time,
-    }));
-
     try {
       const result = (await silentRequest({
         url: "/api/v1/transactions/batch",
         method: "POST",
-        data: { items },
+        data: { items: newItems.map(toPayload) },
       })) as any;
 
       const serverList = result?.list || [];
-      const localToServerId = new Map<string, string>();
       for (let i = 0; i < newItems.length; i++) {
         if (serverList[i]) {
-          localToServerId.set(newItems[i].id, String(serverList[i].id));
+          patches.set(newItems[i].id, {
+            sync_status: "synced",
+            server_id: String(serverList[i].id),
+          });
         }
       }
-
-      const updated = getLocalTransactions().map((t) => {
-        const serverId = localToServerId.get(t.id);
-        if (serverId !== undefined) {
-          return { ...t, sync_status: "synced" as const, server_id: serverId };
-        }
-        return t;
-      });
-      setLocalTransactions(updated);
-      success += result?.count || items.length;
+      success += result?.count || newItems.length;
     } catch (e: any) {
-      console.error("[sync] pushPending batch failed:", e);
+      console.error("[sync] pushPending batch create failed:", e);
       fail += newItems.length;
       lastError = e?.message || "批量同步失败";
-      // 将本批失败的记录标记为 failed，避免死循环阻塞后续正常账单的同步
-      const batchIds = new Set(newItems.map((t) => t.id));
-      const updated = getLocalTransactions().map((t) =>
-        batchIds.has(t.id) ? { ...t, sync_status: "failed" as const } : t,
-      );
-      setLocalTransactions(updated);
+      for (const item of newItems) {
+        patches.set(item.id, { sync_status: "failed" });
+      }
     }
   }
 
-  // 更新：逐条 PUT
-  for (const item of updateItems) {
+  // 2. 更新：优先使用批量 PUT /api/v1/transactions/batch（N -> 1 次请求），兼容老服务端自动降级并发单条 PUT
+  if (updateItems.length > 0) {
     try {
-      await silentRequest({
-        url: `/api/v1/transactions/${item.server_id}`,
+      const batchResult = (await silentRequest({
+        url: "/api/v1/transactions/batch",
         method: "PUT",
         data: {
-          book_id: item.book_id,
-          type: item.type,
-          amount: item.amount,
-          account_id: item.account_id,
-          to_account_id: item.to_account_id,
-          category_id: item.category_id,
-          remark: item.remark,
-          trans_time: item.trans_time,
+          items: updateItems.map((item) => ({
+            id: item.server_id,
+            ...toPayload(item),
+          })),
         },
-      });
-      const updated = getLocalTransactions().map((t) =>
-        t.id === item.id ? { ...t, sync_status: "synced" as const } : t,
-      );
-      setLocalTransactions(updated);
-      success++;
-    } catch (e: any) {
-      console.error(`[sync] pushPending update ${item.id} failed:`, e);
-      const isNotFound =
-        e?.statusCode === 404 ||
-        e?.code === 404 ||
-        e?.message?.includes("404") ||
-        e?.message?.includes("不存在");
+      })) as any;
 
-      if (isNotFound) {
-        // 本地未同步数据权重最大：若服务端记录已被远端删除，自动降级为新建重新入库
-        try {
-          const res = (await silentRequest({
-            url: "/api/v1/transactions",
-            method: "POST",
-            data: {
-              book_id: item.book_id,
-              type: item.type,
-              amount: item.amount,
-              account_id: item.account_id,
-              to_account_id: item.to_account_id,
-              category_id: item.category_id,
-              remark: item.remark,
-              trans_time: item.trans_time,
-            },
-          })) as any;
-          const newServerId = String(res?.id || res?.data?.id || item.id);
-          const updated = getLocalTransactions().map((t) =>
-            t.id === item.id
-              ? { ...t, id: newServerId, server_id: newServerId, sync_status: "synced" as const }
-              : t,
-          );
-          setLocalTransactions(updated);
+      const notFoundSet = new Set<string>(
+        (batchResult?.notFoundIds || []).map((id: any) => String(id)),
+      );
+      const missingItems: LocalTransaction[] = [];
+
+      for (const item of updateItems) {
+        if (notFoundSet.has(String(item.server_id))) {
+          missingItems.push(item);
+        } else {
+          patches.set(item.id, { sync_status: "synced" });
           success++;
-          continue;
-        } catch (createErr: any) {
-          console.error(`[sync] pushPending downgrade create ${item.id} failed:`, createErr);
         }
       }
 
-      fail++;
-      lastError = e?.message || "更新同步失败";
-      const updated = getLocalTransactions().map((t) =>
-        t.id === item.id ? { ...t, sync_status: "failed" as const } : t,
-      );
-      setLocalTransactions(updated);
+      // 服务端已删除的离线修改，批量重新入库（本地未同步数据权重最大）
+      if (missingItems.length > 0) {
+        try {
+          const recreateRes = (await silentRequest({
+            url: "/api/v1/transactions/batch",
+            method: "POST",
+            data: { items: missingItems.map(toPayload) },
+          })) as any;
+          const recreatedList = recreateRes?.list || [];
+          for (let i = 0; i < missingItems.length; i++) {
+            const newId = String(recreatedList[i]?.id || missingItems[i].id);
+            patches.set(missingItems[i].id, {
+              id: newId,
+              server_id: newId,
+              sync_status: "synced",
+            });
+            success++;
+          }
+        } catch (recreateErr: any) {
+          console.error("[sync] pushPending batch recreate failed:", recreateErr);
+          fail += missingItems.length;
+          lastError = recreateErr?.message || "更新同步失败";
+          for (const item of missingItems) {
+            patches.set(item.id, { sync_status: "failed" });
+          }
+        }
+      }
+    } catch (batchErr: any) {
+      const endpointMissing =
+        batchErr?.statusCode === 404 || batchErr?.statusCode === 405;
+      if (endpointMissing) {
+        // 兼容老服务端：有界并发单条 PUT，且仅在内存中记录补丁
+        await runWithConcurrency(
+          updateItems,
+          UPDATE_FALLBACK_CONCURRENCY,
+          async (item) => {
+            try {
+              await silentRequest({
+                url: `/api/v1/transactions/${item.server_id}`,
+                method: "PUT",
+                data: toPayload(item),
+              });
+              patches.set(item.id, { sync_status: "synced" });
+              success++;
+            } catch (e: any) {
+              const isNotFound =
+                e?.statusCode === 404 ||
+                e?.code === 404 ||
+                e?.message?.includes("404") ||
+                e?.message?.includes("不存在");
+              if (isNotFound) {
+                try {
+                  const res = (await silentRequest({
+                    url: "/api/v1/transactions",
+                    method: "POST",
+                    data: toPayload(item),
+                  })) as any;
+                  const newServerId = String(
+                    res?.id || res?.data?.id || item.id,
+                  );
+                  patches.set(item.id, {
+                    id: newServerId,
+                    server_id: newServerId,
+                    sync_status: "synced",
+                  });
+                  success++;
+                  return;
+                } catch (createErr: any) {
+                  console.error(
+                    `[sync] pushPending downgrade create ${item.id} failed:`,
+                    createErr,
+                  );
+                }
+              }
+              fail++;
+              lastError = e?.message || "更新同步失败";
+              patches.set(item.id, { sync_status: "failed" });
+            }
+          },
+        );
+      } else {
+        console.error("[sync] pushPending batch update failed:", batchErr);
+        fail += updateItems.length;
+        lastError = batchErr?.message || "更新同步失败";
+        for (const item of updateItems) {
+          patches.set(item.id, { sync_status: "failed" });
+        }
+      }
     }
   }
 
-  loadTransactions();
+  // 合并最新本地列表并单次落盘 + 直接内存回填 Store（避免二次 JSON.parse）
+  if (patches.size > 0 || dirty) {
+    const latestList = getLocalTransactions().filter(
+      (t) => !(t.deleted === 1 && !t.server_id),
+    );
+    const merged = latestList.map((t) => {
+      const patch = patches.get(t.id);
+      return patch ? { ...t, ...patch } : t;
+    });
+    commitLocalTransactions(merged);
+  }
   setLastSyncTime();
   return { success, fail, ...(lastError ? { error: lastError } : {}) };
 }
@@ -263,16 +300,18 @@ export async function pushPending(): Promise<{ success: number; fail: number; er
 // 将本地已删除且有 server_id 的记录批量同步到服务端做软删除
 export async function pushDeletes(): Promise<number> {
   const localList = getLocalTransactions();
-  // 1. 清理本地无 server_id 的废弃删除记录
-  const sanitizedList = localList.filter((t) => !(t.deleted === 1 && !t.server_id));
-  if (sanitizedList.length !== localList.length) {
-    setLocalTransactions(sanitizedList);
-  }
+  const sanitizedList = localList.filter(
+    (t) => !(t.deleted === 1 && !t.server_id),
+  );
+  const removedInvalid = sanitizedList.length !== localList.length;
 
   const pending = sanitizedList.filter(
     (t) => t.sync_status === "pending" && t.deleted === 1 && Boolean(t.server_id),
   );
-  if (pending.length === 0) return 0;
+  if (pending.length === 0) {
+    if (removedInvalid) commitLocalTransactions(sanitizedList);
+    return 0;
+  }
 
   const ids = pending.map((t) => t.server_id!).filter(Boolean);
 
@@ -285,12 +324,11 @@ export async function pushDeletes(): Promise<number> {
 
     const deleteIds = new Set(pending.map((t) => t.id));
     const remaining = sanitizedList.filter((t) => !deleteIds.has(t.id));
-    setLocalTransactions(remaining);
-    loadTransactions();
-
+    commitLocalTransactions(remaining);
     return ids.length;
   } catch (e) {
     console.error("[sync] pushDeletes failed:", e);
+    if (removedInvalid) commitLocalTransactions(sanitizedList);
     return 0;
   }
 }
@@ -331,20 +369,18 @@ export async function pullFromServer(
 
       for (const t of localList) {
         const isCurrentScope =
-          String(t.book_id) === String(bookId) &&
+          isSameId(t.book_id, bookId) &&
           Boolean(t.trans_time && t.trans_time.startsWith(targetMonth));
 
         if (!isCurrentScope) {
-          // 不属于当前账本或当前月份的数据，原样保留
           reconciledList.push(t);
           continue;
         }
 
-        const sId = t.server_id || t.id;
-        if (serverMap.has(String(sId))) {
-          // 服务端存在该记录：使用服务端权威数据刷新本地
-          const serverItem = serverMap.get(String(sId))!;
-          matchedServerIds.add(String(sId));
+        const sId = String(t.server_id || t.id);
+        const serverItem = serverMap.get(sId);
+        if (serverItem) {
+          matchedServerIds.add(sId);
           reconciledList.push({
             ...t,
             id: String(serverItem.id),
@@ -353,8 +389,13 @@ export async function pullFromServer(
             type: serverItem.type,
             amount: serverItem.amount,
             account_id: String(serverItem.account_id),
-            to_account_id: serverItem.to_account_id ? String(serverItem.to_account_id) : undefined,
-            category_id: serverItem.category_id != null ? String(serverItem.category_id) : undefined,
+            to_account_id: serverItem.to_account_id
+              ? String(serverItem.to_account_id)
+              : undefined,
+            category_id:
+              serverItem.category_id != null
+                ? String(serverItem.category_id)
+                : undefined,
             remark: serverItem.remark || "",
             trans_time: serverItem.trans_time,
             sync_status: "synced",
@@ -362,35 +403,34 @@ export async function pullFromServer(
             updated_at: serverItem.updated_at || serverItem.trans_time,
           });
         } else if (
-          (t.sync_status === "pending" || t.sync_status === "failed" || !t.server_id) &&
+          (t.sync_status === "pending" ||
+            t.sync_status === "failed" ||
+            !t.server_id) &&
           t.deleted !== 1
         ) {
-          // 本地未同步或同步失败的真实数据绝对保护（权重最大）：
-          // 1. 若为本地新建未上报（!t.server_id），保留等待补推
-          // 2. 若为本地离线修改未上报（Boolean(t.server_id)），保留等待 PUT 推送
-          // 3. 若为先前网络波动导致的同步失败（failed），安全保留等待重试
-          // 严禁抹除 server_id，保留原始状态，绝对不丢弃！
+          // 本地未同步或同步失败的真实数据绝对保护，绝不丢弃
           reconciledList.push(t);
-        } else {
-          // 核心对齐修复（同步后以服务器为准）：
-          // 1. 若本地为已同步数据（sync_status === 'synced'）且属于当前拉取月份，
-          //    但服务端未返回该记录，明确说明该记录已被远端（如其他设备）删除，本地直接清理！
-          // 2. 若本地为待删除标记（deleted === 1）但在服务端已无记录，直接清理无残留！
         }
       }
 
-      // 服务端存在但本地尚未收录的记录，新增插入
-      for (const item of serverList) {
-        if (!matchedServerIds.has(String(item.id))) {
-          reconciledList.unshift({
-            id: String(item.id),
-            server_id: String(item.id),
+      // O(N) 收集新增服务端记录并一次性拼接，替代原 O(N^2) unshift 循环
+      const newServerItems: LocalTransaction[] = [];
+      for (let i = serverList.length - 1; i >= 0; i--) {
+        const item = serverList[i];
+        const idStr = String(item.id);
+        if (!matchedServerIds.has(idStr)) {
+          newServerItems.push({
+            id: idStr,
+            server_id: idStr,
             book_id: String(item.book_id),
             type: item.type,
             amount: item.amount,
             account_id: String(item.account_id),
-            to_account_id: item.to_account_id ? String(item.to_account_id) : undefined,
-            category_id: item.category_id != null ? String(item.category_id) : undefined,
+            to_account_id: item.to_account_id
+              ? String(item.to_account_id)
+              : undefined,
+            category_id:
+              item.category_id != null ? String(item.category_id) : undefined,
             remark: item.remark || "",
             trans_time: item.trans_time,
             sync_status: "synced",
@@ -401,8 +441,11 @@ export async function pullFromServer(
         }
       }
 
-      setLocalTransactions(reconciledList);
-      loadTransactions();
+      const merged =
+        newServerItems.length > 0
+          ? newServerItems.concat(reconciledList)
+          : reconciledList;
+      commitLocalTransactions(merged);
       setLastSyncTime();
 
       return serverList.length;
@@ -418,8 +461,11 @@ export async function pullFromServer(
   return promise;
 }
 
-// 单次同步周期：先推后拉，syncing 锁防止并发
-export async function runSyncCycle(bookId: string, silent = true): Promise<{
+// 单次同步周期：严格按 pushDeletes -> pushPending -> pullFromServer 顺序在 syncing 锁保护下执行
+export async function runSyncCycle(
+  bookId: string,
+  _silent = true,
+): Promise<{
   pushed: number;
   pulled: number;
   failed: number;
@@ -452,7 +498,6 @@ export async function fullSync(bookId: string): Promise<{
   return runSyncCycle(bookId, false);
 }
 
-// 启动后台同步：定时轮询 + 网络恢复时触发
 export function scheduleSync(bookId: string) {
   stopSync();
 
@@ -460,7 +505,6 @@ export function scheduleSync(bookId: string) {
     runSyncCycle(bookId, true);
   }, SYNC_INTERVAL) as unknown as number;
 
-  // 断网恢复后立即同步一次
   networkChangeHandler = (res: any) => {
     if (res.isConnected) {
       runSyncCycle(bookId, true);

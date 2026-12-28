@@ -1,6 +1,16 @@
 spring:
   application:
     name: back_end
+  threads:
+    virtual:
+      enabled: true
+  datasource:
+    hikari:
+      maximum-pool-size: 20
+      minimum-idle: 5
+      connection-timeout: 10000
+      idle-timeout: 300000
+      max-lifetime: 1800000
   profiles:
     active: ${SPRING_PROFILES_ACTIVE:dev}
   config:
@@ -52,6 +62,10 @@ logging:
     com.example.back_end.mapper: warn # 需要调试 SQL 时改为 debug
 
 server:
+  compression:
+    enabled: true
+    mime-types: application/json,text/csv,text/plain
+    min-response-size: 1024
   servlet:
     context-path: /api/v1
     encoding:

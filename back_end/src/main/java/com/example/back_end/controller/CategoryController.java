@@ -4,6 +4,7 @@ import com.example.back_end.common.Result;
 import com.example.back_end.dto.request.CategoryRequest;
 import com.example.back_end.dto.response.CategoryResponse;
 import com.example.back_end.service.IUserCategoryService;
+import com.example.back_end.utils.HashUtils;
 import jakarta.validation.Valid;
 import java.util.List;
 import java.util.Map;
@@ -25,8 +26,8 @@ public class CategoryController {
             @RequestHeader(value = "If-None-Match", required = false) String ifNoneMatch) {
         List<CategoryResponse> categories = userCategoryService.listAll();
         String etag = computeEtag(categories);
-        if (etag.equals(ifNoneMatch)) {
-            return ResponseEntity.status(HttpStatus.NOT_MODIFIED).build();
+        if (matchesEtag(etag, ifNoneMatch)) {
+            return ResponseEntity.status(HttpStatus.NOT_MODIFIED).eTag(etag).build();
         }
         return ResponseEntity.ok().eTag(etag).body(Result.ok(categories));
     }
@@ -89,8 +90,31 @@ public class CategoryController {
         return Result.ok("删除成功", null);
     }
 
+    /**
+     * 规范化比对 If-None-Match 与未加引号的 ETag：Spring ResponseEntity.eTag() 会自动包双引号，
+     * 客户端回传的 If-None-Match 可能为 "abc"、W/"abc" 或多值逗号列表。
+     */
+    private boolean matchesEtag(String rawEtag, String ifNoneMatch) {
+        if (ifNoneMatch == null || ifNoneMatch.isBlank()) {
+            return false;
+        }
+        for (String candidate : ifNoneMatch.split(",")) {
+            String normalized = candidate.trim();
+            if (normalized.startsWith("W/") || normalized.startsWith("w/")) {
+                normalized = normalized.substring(2).trim();
+            }
+            if (normalized.length() >= 2 && normalized.startsWith("\"") && normalized.endsWith("\"")) {
+                normalized = normalized.substring(1, normalized.length() - 1);
+            }
+            if (rawEtag.equals(normalized) || "*".equals(normalized)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private String computeEtag(List<CategoryResponse> categories) {
-        StringBuilder sb = new StringBuilder();
+        StringBuilder sb = new StringBuilder(categories.size() * 48);
         for (CategoryResponse c : categories) {
             sb.append(c.id())
                     .append(':')
@@ -111,6 +135,6 @@ public class CategoryController {
                     .append(c.visible())
                     .append(',');
         }
-        return String.valueOf(Math.abs(sb.toString().hashCode()));
+        return HashUtils.sha256Hex(sb.toString()).substring(0, 16);
     }
 }

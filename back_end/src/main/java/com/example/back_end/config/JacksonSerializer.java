@@ -11,7 +11,12 @@ public class JacksonSerializer implements RedisSerializer<Object> {
 
     private static final Set<String> ALLOWED_TYPES = Set.of(
             "com.example.back_end.dto.response.TransactionListResponse",
-            "com.example.back_end.dto.response.TransactionResponse");
+            "com.example.back_end.dto.response.TransactionResponse",
+            "com.example.back_end.dto.response.StatisticsResponse",
+            "com.example.back_end.dto.response.TrendResponse",
+            "com.example.back_end.dto.cache.CachedWrappers$OwnedBookIds",
+            "com.example.back_end.dto.cache.CachedWrappers$CategoryList",
+            "com.example.back_end.dto.cache.CachedWrappers$AccountList");
 
     private final ObjectMapper mapper;
 

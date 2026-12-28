@@ -2,13 +2,23 @@ package com.example.back_end.config;
 
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
-import java.time.Duration;
+import java.util.List;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.web.servlet.HandlerInterceptor;
 
 @Slf4j
 public class RateLimitInterceptor implements HandlerInterceptor {
+
+    /**
+     * 原子限流 Lua 脚本：1 次 RTT 同时完成 INCR + 首次 EXPIRE，消除崩溃导致永久封禁的竞态。
+     */
+    private static final DefaultRedisScript<Long> INCR_WITH_TTL_SCRIPT = new DefaultRedisScript<>(
+            "local c = redis.call('INCR', KEYS[1]); if c == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]); end; return c;",
+            Long.class);
+
+    private static final String WINDOW_SECONDS = "60";
 
     private final StringRedisTemplate redis;
 
@@ -47,16 +57,11 @@ public class RateLimitInterceptor implements HandlerInterceptor {
             return true;
         }
 
-        // 滑动计数：Redis INCR + 1 分钟过期，超过阈值返回 429
         String key = prefix + clientIp;
         Long count;
         try {
-            count = redis.opsForValue().increment(key);
-            if (count != null && count == 1) {
-                redis.expire(key, Duration.ofMinutes(1));
-            }
+            count = redis.execute(INCR_WITH_TTL_SCRIPT, List.of(key), WINDOW_SECONDS);
         } catch (Exception e) {
-            // Redis 故障时放行，保证可用性（限流失效但记录告警）
             log.error("限流计数失败，本次放行 path={} ip={}", path, clientIp, e);
             return true;
         }

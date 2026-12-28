@@ -1,40 +1,46 @@
 package com.example.back_end.service.impl;
 
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
-import com.example.back_end.common.BizException;
+import com.example.back_end.dto.cache.CachedWrappers;
 import com.example.back_end.dto.response.AccountResponse;
 import com.example.back_end.entity.Account;
-import com.example.back_end.mapper.AccountBookMapper;
 import com.example.back_end.mapper.AccountMapper;
+import com.example.back_end.service.BookOwnershipGuard;
 import com.example.back_end.service.IAccountService;
-import com.example.back_end.utils.AuthUtils;
+import com.example.back_end.utils.SafeCacheOps;
 import java.util.List;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.cache.CacheManager;
 import org.springframework.stereotype.Service;
 
 @Service
 public class AccountServiceImpl extends ServiceImpl<AccountMapper, Account> implements IAccountService {
 
-    private final AccountBookMapper accountBookMapper;
+    public static final String CACHE_NAME = "accounts";
 
-    public AccountServiceImpl(AccountBookMapper accountBookMapper) {
-        this.accountBookMapper = accountBookMapper;
+    private final BookOwnershipGuard bookOwnershipGuard;
+    private final CacheManager cacheManager;
+
+    @Autowired
+    public AccountServiceImpl(
+            BookOwnershipGuard bookOwnershipGuard, @Autowired(required = false) CacheManager cacheManager) {
+        this.bookOwnershipGuard = bookOwnershipGuard;
+        this.cacheManager = cacheManager;
     }
 
-    // 账本归属校验：账户操作必须发生在当前用户拥有的账本下
-    private void validateBookOwnership(Long bookId) {
-        if (bookId == null) {
-            throw new BizException("账本ID不能为空");
-        }
-        var book = accountBookMapper.selectById(bookId);
-        if (book == null || !book.getOwnerId().equals(AuthUtils.getCurrentUserId())) {
-            throw new BizException("无权访问该账本");
-        }
-    }
-
+    @Override
     public List<AccountResponse> listByBookId(Long bookId) {
-        validateBookOwnership(bookId);
-        return lambdaQuery().eq(Account::getBookId, bookId).orderByAsc(Account::getSortOrder).list().stream()
-                .map(AccountResponse::from)
-                .toList();
+        bookOwnershipGuard.requireOwned(bookId);
+        CachedWrappers.AccountList cached =
+                SafeCacheOps.get(cacheManager, CACHE_NAME, bookId, CachedWrappers.AccountList.class);
+        if (cached != null && cached.items() != null) {
+            return cached.items();
+        }
+        List<AccountResponse> list =
+                lambdaQuery().eq(Account::getBookId, bookId).orderByAsc(Account::getSortOrder).list().stream()
+                        .map(AccountResponse::from)
+                        .toList();
+        SafeCacheOps.put(cacheManager, CACHE_NAME, bookId, new CachedWrappers.AccountList(list));
+        return list;
     }
 }

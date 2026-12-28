@@ -216,8 +216,10 @@ async function onSendCode() {
         countdownTimer = null;
       }
     }, 1000);
-  } catch {
-    uni.showToast({ title: "发送失败，请稍后重试", icon: "error" });
+  } catch (e: any) {
+    if (!e?.message) {
+      uni.showToast({ title: "发送失败，请稍后重试", icon: "none" });
+    }
   } finally {
     sendingCode.value = false;
   }
@@ -254,8 +256,12 @@ async function onSubmit() {
       setTimeout(() => {
         uni.navigateBack();
       }, 600);
-    } catch {
-      uni.showToast({ title: "修改失败，请检查当前密码是否正确", icon: "error" });
+    } catch (e: any) {
+      uni.showToast({
+        title: e?.message || "修改失败，请检查当前密码是否正确",
+        icon: "none",
+        duration: 3000,
+      });
     } finally {
       submitting.value = false;
     }
@@ -291,8 +297,12 @@ async function onSubmit() {
     setTimeout(() => {
       uni.navigateBack();
     }, 600);
-  } catch {
-    uni.showToast({ title: "重置失败，请检查验证码是否正确", icon: "error" });
+  } catch (e: any) {
+    uni.showToast({
+      title: e?.message || "重置失败，请检查验证码是否正确",
+      icon: "none",
+      duration: 3000,
+    });
   } finally {
     submitting.value = false;
   }

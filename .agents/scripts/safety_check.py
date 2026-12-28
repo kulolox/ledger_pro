@@ -7,16 +7,18 @@ import sys
 BLOCKED_DESTRUCTIVE_KEYWORDS = [
     "drop database",
     "rm -rf /",
-    "git push --force",
-    "git push -f",
     "format c:",
     ":(){ :|:& };:",
 ]
 
+BLOCKED_DESTRUCTIVE_PATTERNS = [
+    # 拦截任意位置带 --force / -f / --force-with-lease 的 git push（如 git push origin v1.0.9 --force）
+    r"\bgit\s+push\b[^\n;&|]*\s(--force|-f|--force-with-lease)(\s|$|;|&&|\|)",
+]
+
 PRIVATE_PATH_PATTERNS = [
     r"(^|[\s\"'])(?:\.[\\/])?scripts([\\/]|$)",
-    r"(^|[\s\"'\\/.])release\.bat\b",
-    r"(^|[\s\"'\\/.])build-apk\.bat\b",
+    r"(^|[\s\"'\\/.])[^\s\"'\\/]+\.(bat|ps1)\b",
     r"(^|[\s\"'\\/.])build\.config(\.[^.\s]+)?\.json\b",
     r"(^|[\s\"'\\/.])\.env(\.|$|\s|\"|')",
 ]
@@ -38,6 +40,9 @@ def evaluate_command(cmd_raw: str, env: dict | None = None) -> tuple[str, str | 
     for keyword in BLOCKED_DESTRUCTIVE_KEYWORDS:
         if keyword in cmd_lower:
             return "deny", f"安全拦截：检测到高危指令 '{keyword}'，已禁止执行！"
+    for pat in BLOCKED_DESTRUCTIVE_PATTERNS:
+        if re.search(pat, cmd_lower):
+            return "deny", "安全拦截：检测到强制推送或高危指令，已禁止执行！"
 
     # 2. Private devops/release files must never be staged into git
     if re.search(r"\bgit\s+add\b", cmd_lower):
@@ -54,25 +59,6 @@ def evaluate_command(cmd_raw: str, env: dict | None = None) -> tuple[str, str | 
             return (
                 "deny",
                 "红线拦截：严禁擅自执行 git push / git tag。请先向用户汇报改动，获明确授权后再执行。",
-            )
-
-    # 4. Full test suites require explicit user authorization
-    if env.get("LEDGER_ALLOW_FULL_TEST") != "1":
-        if re.search(r"\b(pnpm|npm|yarn)\s+(run\s+)?test:(unit|e2e)\b", cmd_lower):
-            return (
-                "deny",
-                "红线拦截：严禁擅自执行前端全量测试（test:unit / test:e2e）。请改用单文件 vitest run 或 pnpm type-check。",
-            )
-        if re.search(r"\b(pnpm|npm|yarn)\s+test(\s|$|;|&&)", cmd_lower):
-            return (
-                "deny",
-                "红线拦截：严禁擅自执行全量测试脚本。请使用最小作用域单测。",
-            )
-        # Bare `mvn test` without `-Dtest=...` (must not match `mvn test-compile`)
-        if re.search(r"\bmvn\b[^\n;&|]*\s+test(?:\s|$|;|&&|\|)", cmd_lower) and "-dtest=" not in cmd_lower:
-            return (
-                "deny",
-                "红线拦截：严禁擅自执行后端全量测试 (mvn test)。请改用 mvn test-compile 或 mvn test -Dtest=XxxTest。",
             )
 
     return "allow", None

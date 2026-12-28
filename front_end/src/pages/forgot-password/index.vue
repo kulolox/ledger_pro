@@ -192,8 +192,12 @@ const handleReset = async () => {
     setTimeout(() => {
       uni.navigateBack();
     }, 500);
-  } catch (_e) {
-    uni.showToast({ title: "重置失败，请检查验证码是否正确", icon: "error" });
+  } catch (e: any) {
+    uni.showToast({
+      title: e?.message || "重置失败，请检查验证码是否正确",
+      icon: "none",
+      duration: 3000,
+    });
   } finally {
     loading.value = false;
   }

@@ -20,6 +20,7 @@ import com.example.back_end.utils.CaptchaUtil;
 import com.example.back_end.utils.JwtUtils;
 import com.example.back_end.utils.RsaUtils;
 import com.example.back_end.utils.SanitizeUtils;
+import io.jsonwebtoken.Claims;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
@@ -175,8 +176,9 @@ public class AuthServiceImpl extends ServiceImpl<UserMapper, User> implements IA
     public void logout(String accessToken, String refreshToken) {
         boolean accessOk = false;
         boolean refreshOk = false;
-        if (accessToken != null && jwtUtils.validateToken(accessToken)) {
-            Date exp = jwtUtils.getExpiration(accessToken);
+        Claims accessClaims = jwtUtils.parseClaimsIfValid(accessToken);
+        if (accessClaims != null) {
+            Date exp = accessClaims.getExpiration();
             long ttl = Duration.between(Instant.now(), exp.toInstant()).toSeconds();
             try {
                 tokenBlacklistService.blacklist(accessToken, ttl);
@@ -185,8 +187,9 @@ public class AuthServiceImpl extends ServiceImpl<UserMapper, User> implements IA
                 log.error("access token 拉黑失败，token 将保留至自然过期", e);
             }
         }
-        if (refreshToken != null && jwtUtils.validateRefreshToken(refreshToken)) {
-            Date exp = jwtUtils.getExpiration(refreshToken);
+        Claims refreshClaims = jwtUtils.parseRefreshClaimsIfValid(refreshToken);
+        if (refreshClaims != null) {
+            Date exp = refreshClaims.getExpiration();
             long ttl = Duration.between(Instant.now(), exp.toInstant()).toSeconds();
             try {
                 tokenBlacklistService.blacklist(refreshToken, ttl);
@@ -255,24 +258,23 @@ public class AuthServiceImpl extends ServiceImpl<UserMapper, User> implements IA
 
     @Override
     public LoginResponse refresh(String refreshToken) {
-        if (refreshToken == null || !jwtUtils.validateRefreshToken(refreshToken)) {
+        Claims refreshClaims = jwtUtils.parseRefreshClaimsIfValid(refreshToken);
+        if (refreshClaims == null) {
             throw new BizException(401, "refresh_token无效或已过期，请重新登录");
         }
         if (tokenBlacklistService.isBlacklisted(refreshToken)) {
             throw new BizException(401, "refresh_token已被注销，请重新登录");
         }
-        Long userId = jwtUtils.getUserIdFromToken(refreshToken);
-        String email = jwtUtils.getEmailFromToken(refreshToken);
+        Long userId = refreshClaims.get("userId", Long.class);
+        String email = refreshClaims.getSubject();
         var user = getById(userId);
         if (user == null || user.getDeleted() == 1) {
             throw new BizException(401, "用户不存在");
         }
         String newToken = jwtUtils.generateToken(userId, email);
         String newRefreshToken = jwtUtils.generateRefreshToken(userId, email);
-        var userInfo = new UserInfoResponse(
-                user.getId(), user.getNickname(), user.getAvatarUrl(), user.getEmail(), user.getPhone());
         log.info("token 刷新成功 userId={}", userId);
-        return new LoginResponse(newToken, newRefreshToken, userInfo);
+        return new LoginResponse(newToken, newRefreshToken, toUserInfo(user));
     }
 
     private UserInfoResponse toUserInfo(User user) {

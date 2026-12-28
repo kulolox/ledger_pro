@@ -4,13 +4,16 @@ import com.example.back_end.service.IVerificationCodeService;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.scheduling.annotation.Scheduled;
 
 @Slf4j
 public class MemoryVerificationCodeService implements IVerificationCodeService {
 
+    private static final int MAX_ENTRIES = 10_000;
+
     private record ExpiringItem(String value, long expireAt) {
-        boolean isExpired() {
-            return System.currentTimeMillis() > expireAt;
+        boolean isExpired(long now) {
+            return now > expireAt;
         }
     }
 
@@ -21,6 +24,9 @@ public class MemoryVerificationCodeService implements IVerificationCodeService {
     @Override
     public void saveCaptcha(String captchaKey, String code, long ttlSeconds) {
         if (captchaKey == null || code == null) return;
+        if (captchaMap.size() >= MAX_ENTRIES) {
+            cleanupExpired();
+        }
         captchaMap.put(
                 captchaKey, new ExpiringItem(code.toUpperCase(), System.currentTimeMillis() + ttlSeconds * 1000));
     }
@@ -29,7 +35,7 @@ public class MemoryVerificationCodeService implements IVerificationCodeService {
     public boolean verifyAndInvalidateCaptcha(String captchaKey, String code) {
         if (captchaKey == null || code == null) return false;
         ExpiringItem item = captchaMap.remove(captchaKey);
-        if (item == null || item.isExpired()) {
+        if (item == null || item.isExpired(System.currentTimeMillis())) {
             return false;
         }
         return item.value().equalsIgnoreCase(code.trim());
@@ -38,6 +44,9 @@ public class MemoryVerificationCodeService implements IVerificationCodeService {
     @Override
     public void saveRegisterCode(String email, String code, long ttlSeconds) {
         if (email == null || code == null) return;
+        if (regCodeMap.size() >= MAX_ENTRIES) {
+            cleanupExpired();
+        }
         regCodeMap.put(
                 email.toLowerCase().trim(),
                 new ExpiringItem(code.trim(), System.currentTimeMillis() + ttlSeconds * 1000));
@@ -48,7 +57,9 @@ public class MemoryVerificationCodeService implements IVerificationCodeService {
         if (email == null || code == null) return false;
         String key = email.toLowerCase().trim();
         ExpiringItem item = regCodeMap.get(key);
-        if (item != null && !item.isExpired() && item.value().equals(code.trim())) {
+        if (item != null
+                && !item.isExpired(System.currentTimeMillis())
+                && item.value().equals(code.trim())) {
             regCodeMap.remove(key);
             return true;
         }
@@ -58,13 +69,27 @@ public class MemoryVerificationCodeService implements IVerificationCodeService {
     @Override
     public boolean isRegisterCooldown(String email) {
         if (email == null) return false;
-        Long expireAt = cooldownMap.get(email.toLowerCase().trim());
-        return expireAt != null && System.currentTimeMillis() <= expireAt;
+        String key = email.toLowerCase().trim();
+        Long expireAt = cooldownMap.get(key);
+        if (expireAt == null) return false;
+        if (System.currentTimeMillis() > expireAt) {
+            cooldownMap.remove(key, expireAt);
+            return false;
+        }
+        return true;
     }
 
     @Override
     public void setRegisterCooldown(String email, long cooldownSeconds) {
         if (email == null) return;
         cooldownMap.put(email.toLowerCase().trim(), System.currentTimeMillis() + cooldownSeconds * 1000);
+    }
+
+    @Scheduled(fixedDelay = 300_000)
+    public void cleanupExpired() {
+        long now = System.currentTimeMillis();
+        captchaMap.entrySet().removeIf(e -> e.getValue().isExpired(now));
+        regCodeMap.entrySet().removeIf(e -> e.getValue().isExpired(now));
+        cooldownMap.entrySet().removeIf(e -> now > e.getValue());
     }
 }

@@ -1,5 +1,22 @@
 import request from "@/utils/request";
-import { encryptPassword } from "@/utils/crypto";
+import type { AmountFen, SnowflakeId } from "@/types/domain";
+
+async function encryptPwd(plaintext: string): Promise<string> {
+  const { encryptPassword } = await import("@/utils/crypto");
+  return encryptPassword(plaintext);
+}
+
+async function withKeyRefreshOnDecryptError<T>(fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (e: any) {
+    if (e?.code === 400 && typeof e?.message === "string" && e.message.includes("密钥")) {
+      const { clearPublicKeyCache } = await import("@/utils/crypto");
+      clearPublicKeyCache();
+    }
+    throw e;
+  }
+}
 
 // ========== 认证相关 ==========
 
@@ -19,14 +36,20 @@ export const sendRegisterCode = (data: {
 };
 
 export const login = async (data: { email: string; password: string }) => {
-  const encryptedPassword = await encryptPassword(data.password);
-  return request.post<{
-    token: string;
-    refreshToken: string;
-    userInfo: UserInfo;
-  }>("/api/v1/auth/login", {
-    email: data.email,
-    password: encryptedPassword,
+  return withKeyRefreshOnDecryptError(async () => {
+    const encryptedPassword = await encryptPwd(data.password);
+    return request.post<{
+      token: string;
+      refreshToken: string;
+      userInfo: UserInfo;
+    }>(
+      "/api/v1/auth/login",
+      {
+        email: data.email,
+        password: encryptedPassword,
+      },
+      { suppressErrorToast: true },
+    );
   });
 };
 
@@ -36,17 +59,22 @@ export const register = async (data: {
   nickname: string;
   code: string;
 }) => {
-  const encryptedPassword = await encryptPassword(data.password);
-  console.log("encryptedPassword", encryptedPassword);
-  return request.post<{
-    token: string;
-    refreshToken: string;
-    userInfo: UserInfo;
-  }>("/api/v1/auth/register", {
-    email: data.email,
-    password: encryptedPassword,
-    nickname: data.nickname,
-    code: data.code,
+  return withKeyRefreshOnDecryptError(async () => {
+    const encryptedPassword = await encryptPwd(data.password);
+    return request.post<{
+      token: string;
+      refreshToken: string;
+      userInfo: UserInfo;
+    }>(
+      "/api/v1/auth/register",
+      {
+        email: data.email,
+        password: encryptedPassword,
+        nickname: data.nickname,
+        code: data.code,
+      },
+      { suppressErrorToast: true },
+    );
   });
 };
 
@@ -63,11 +91,17 @@ export const resetPassword = async (data: {
   code: string;
   new_password: string;
 }) => {
-  const encryptedPassword = await encryptPassword(data.new_password);
-  return request.post("/api/v1/auth/reset-password", {
-    email: data.email,
-    code: data.code,
-    new_password: encryptedPassword,
+  return withKeyRefreshOnDecryptError(async () => {
+    const encryptedPassword = await encryptPwd(data.new_password);
+    return request.post(
+      "/api/v1/auth/reset-password",
+      {
+        email: data.email,
+        code: data.code,
+        new_password: encryptedPassword,
+      },
+      { suppressErrorToast: true },
+    );
   });
 };
 
@@ -135,11 +169,17 @@ export const changePassword = async (data: {
   old_password: string;
   new_password: string;
 }) => {
-  const encryptedOldPassword = await encryptPassword(data.old_password);
-  const encryptedNewPassword = await encryptPassword(data.new_password);
-  return request.put("/api/v1/user/password", {
-    old_password: encryptedOldPassword,
-    new_password: encryptedNewPassword,
+  return withKeyRefreshOnDecryptError(async () => {
+    const encryptedOldPassword = await encryptPwd(data.old_password);
+    const encryptedNewPassword = await encryptPwd(data.new_password);
+    return request.put(
+      "/api/v1/user/password",
+      {
+        old_password: encryptedOldPassword,
+        new_password: encryptedNewPassword,
+      },
+      { suppressErrorToast: true },
+    );
   });
 };
 
@@ -190,8 +230,28 @@ export const updateTransaction = (
   return request.put<Transaction>(`/api/v1/transactions/${id}`, data);
 };
 
-export const deleteTransaction = (id: string) => {
+export const deleteTransaction = (id: SnowflakeId) => {
   return request.delete<void>(`/api/v1/transactions/${id}`);
+};
+
+export const batchUpdateTransactions = (data: {
+  items: Array<{
+    id: SnowflakeId;
+    book_id?: SnowflakeId;
+    type?: number;
+    amount?: AmountFen;
+    account_id?: SnowflakeId;
+    to_account_id?: SnowflakeId;
+    category_id?: SnowflakeId;
+    remark?: string;
+    trans_time?: string;
+  }>;
+}) => {
+  return request.put<{
+    list: Transaction[];
+    count: number;
+    notFoundIds: SnowflakeId[];
+  }>("/api/v1/transactions/batch", data);
 };
 
 // ========== 分类相关 ==========

@@ -3,7 +3,6 @@ package com.example.back_end.controller;
 import com.example.back_end.common.Result;
 import com.example.back_end.dto.response.AppVersionResponse;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.servlet.http.HttpServletRequest;
 import java.io.File;
 import java.net.URI;
@@ -25,6 +24,7 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import tools.jackson.databind.ObjectMapper;
 
 @RestController
 @RequestMapping("/system")
@@ -202,17 +202,34 @@ public class SystemController {
                 .body(resource);
     }
 
+    private record CachedMeta(String path, long lastModified, ApkReleaseMetadata meta) {}
+
+    private record CachedApkFile(long scannedAtMillis, File file) {}
+
+    private static final long APK_SCAN_CACHE_TTL_MS = 10_000L;
+
+    private volatile CachedMeta cachedMeta;
+    private volatile CachedApkFile cachedApkFile;
+
     private ApkReleaseMetadata readReleaseMetadata() {
         if (metaFilePath == null || metaFilePath.isBlank()) {
             return null;
         }
         try {
-            Path metaPath = Path.of(metaFilePath);
-            File file = metaPath.toFile();
-            if (file.exists() && file.isFile()) {
-                ObjectMapper mapper = objectMapper != null ? objectMapper : new ObjectMapper();
-                return mapper.readValue(file, ApkReleaseMetadata.class);
+            File file = Path.of(metaFilePath).toFile();
+            if (!file.exists() || !file.isFile()) {
+                cachedMeta = null;
+                return null;
             }
+            long modified = file.lastModified();
+            CachedMeta current = cachedMeta;
+            if (current != null && metaFilePath.equals(current.path()) && current.lastModified() == modified) {
+                return current.meta();
+            }
+            ObjectMapper mapper = objectMapper != null ? objectMapper : new ObjectMapper();
+            ApkReleaseMetadata parsed = mapper.readValue(file, ApkReleaseMetadata.class);
+            cachedMeta = new CachedMeta(metaFilePath, modified, parsed);
+            return parsed;
         } catch (Exception ignored) {
         }
         return null;
@@ -230,12 +247,19 @@ public class SystemController {
                 return target;
             }
         }
-        File[] files = dir.listFiles((d, name) -> name.toLowerCase().endsWith(".apk"));
-        if (files == null || files.length == 0) {
-            return null;
+        long now = System.currentTimeMillis();
+        CachedApkFile current = cachedApkFile;
+        if (current != null && (now - current.scannedAtMillis()) < APK_SCAN_CACHE_TTL_MS) {
+            return current.file();
         }
-        Arrays.sort(files, Comparator.comparingLong(File::lastModified).reversed());
-        return files[0];
+        File[] files = dir.listFiles((d, name) -> name.toLowerCase().endsWith(".apk"));
+        File latest = null;
+        if (files != null && files.length > 0) {
+            Arrays.sort(files, Comparator.comparingLong(File::lastModified).reversed());
+            latest = files[0];
+        }
+        cachedApkFile = new CachedApkFile(now, latest);
+        return latest;
     }
 
     private boolean isNewerVersion(String latest, String current) {

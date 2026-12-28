@@ -16,13 +16,17 @@ import com.example.back_end.mapper.AccountMapper;
 import com.example.back_end.mapper.TransactionMapper;
 import com.example.back_end.mapper.UserCategoryMapper;
 import com.example.back_end.mapper.UserMapper;
+import com.example.back_end.service.BookCacheVersionService;
+import com.example.back_end.service.BookOwnershipGuard;
 import com.example.back_end.service.IUserService;
 import com.example.back_end.utils.AuthUtils;
 import com.example.back_end.utils.RsaUtils;
+import com.example.back_end.utils.SafeCacheOps;
 import com.example.back_end.utils.SanitizeUtils;
 import java.util.List;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.cache.CacheManager;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -31,33 +35,53 @@ import org.springframework.transaction.annotation.Transactional;
 @Slf4j
 public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements IUserService {
 
-    @Autowired(required = false)
-    private RsaUtils rsaUtils;
+    private final RsaUtils rsaUtils;
+    private final BCryptPasswordEncoder passwordEncoder;
+    private final AccountBookMapper accountBookMapper;
+    private final AccountMapper accountMapper;
+    private final TransactionMapper transactionMapper;
+    private final UserCategoryMapper userCategoryMapper;
+    private final BookOwnershipGuard bookOwnershipGuard;
+    private final BookCacheVersionService cacheVersionService;
+    private final CacheManager cacheManager;
 
-    @Autowired(required = false)
-    private BCryptPasswordEncoder passwordEncoder;
+    @Autowired
+    public UserServiceImpl(
+            @Autowired(required = false) RsaUtils rsaUtils,
+            @Autowired(required = false) BCryptPasswordEncoder passwordEncoder,
+            @Autowired(required = false) AccountBookMapper accountBookMapper,
+            @Autowired(required = false) AccountMapper accountMapper,
+            @Autowired(required = false) TransactionMapper transactionMapper,
+            @Autowired(required = false) UserCategoryMapper userCategoryMapper,
+            @Autowired(required = false) BookOwnershipGuard bookOwnershipGuard,
+            @Autowired(required = false) BookCacheVersionService cacheVersionService,
+            @Autowired(required = false) CacheManager cacheManager) {
+        this.rsaUtils = rsaUtils;
+        this.passwordEncoder = passwordEncoder;
+        this.accountBookMapper = accountBookMapper;
+        this.accountMapper = accountMapper;
+        this.transactionMapper = transactionMapper;
+        this.userCategoryMapper = userCategoryMapper;
+        this.bookOwnershipGuard = bookOwnershipGuard;
+        this.cacheVersionService = cacheVersionService;
+        this.cacheManager = cacheManager;
+    }
 
-    @Autowired(required = false)
-    private AccountBookMapper accountBookMapper;
+    public UserServiceImpl() {
+        this(null, null, null, null, null, null, null, null, null);
+    }
 
-    @Autowired(required = false)
-    private AccountMapper accountMapper;
-
-    @Autowired(required = false)
-    private TransactionMapper transactionMapper;
-
-    @Autowired(required = false)
-    private UserCategoryMapper userCategoryMapper;
-
+    @Override
     public UserInfoResponse getInfo() {
         Long userId = AuthUtils.getCurrentUserId();
         User user = getById(userId);
         if (user == null) {
             throw new BizException("用户不存在");
         }
-        return toUserInfo(user);
+        return UserInfoResponse.from(user);
     }
 
+    @Override
     public UserInfoResponse updateInfo(UpdateUserRequest req) {
         Long userId = AuthUtils.getCurrentUserId();
         User user = getById(userId);
@@ -88,7 +112,7 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements IU
 
         updateById(user);
         log.info("更新用户信息 userId={}", userId);
-        return toUserInfo(user);
+        return UserInfoResponse.from(user);
     }
 
     @Override
@@ -126,11 +150,13 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements IU
             throw new BizException("用户不存在");
         }
 
+        List<Long> bookIds = List.of();
         if (accountBookMapper != null) {
-            List<AccountBook> books = accountBookMapper.selectList(
-                    new LambdaQueryWrapper<AccountBook>().eq(AccountBook::getOwnerId, userId));
+            List<AccountBook> books = accountBookMapper.selectList(new LambdaQueryWrapper<AccountBook>()
+                    .select(AccountBook::getId)
+                    .eq(AccountBook::getOwnerId, userId));
             if (books != null && !books.isEmpty()) {
-                List<Long> bookIds = books.stream().map(AccountBook::getId).toList();
+                bookIds = books.stream().map(AccountBook::getId).toList();
                 if (transactionMapper != null) {
                     transactionMapper.delete(new LambdaQueryWrapper<Transaction>().in(Transaction::getBookId, bookIds));
                 }
@@ -152,10 +178,18 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements IU
         user.setEmail(archivedEmail);
         updateById(user);
         removeById(userId);
-        log.info("用户注销账号成功 userId={}", userId);
-    }
 
-    private UserInfoResponse toUserInfo(User user) {
-        return UserInfoResponse.from(user);
+        // 销户后清理该用户全部相关缓存
+        if (bookOwnershipGuard != null) {
+            bookOwnershipGuard.evictUser(userId);
+        }
+        if (cacheVersionService != null && !bookIds.isEmpty()) {
+            cacheVersionService.bumpAll(userId, bookIds);
+        }
+        SafeCacheOps.evict(cacheManager, UserCategoryServiceImpl.CACHE_NAME, userId);
+        for (Long bid : bookIds) {
+            SafeCacheOps.evict(cacheManager, AccountServiceImpl.CACHE_NAME, bid);
+        }
+        log.info("用户注销账号成功 userId={}", userId);
     }
 }

@@ -402,6 +402,7 @@ import ColorPicker from "@/components/ColorPicker.vue";
 import { useDialog } from "@wot-ui/ui";
 import { useCategories } from "@/stores/categoryStore";
 import { useTheme, syncThemeFromStorage } from "@/stores/themeStore";
+import { isSameId } from "@/types/domain";
 import type { Category } from "@/constants/categories";
 import { getCategoryTransactionCount } from "@/api/common";
 
@@ -746,26 +747,30 @@ async function onToggleVisible(cat: Category) {
       return;
     }
 
-    const otherVisible = visibleCategoryList.value.filter((c) => c.id !== cat.id);
+    const otherVisible = visibleCategoryList.value.filter(
+      (c) => !isSameId(c.id, cat.id),
+    );
     const updatedCat = { ...cat, visible: 0 };
     const newFullList = [...otherVisible, ...hiddenCategoryList.value, updatedCat];
     categories.value[currentTab.value] = newFullList;
 
     try {
-      await toggleVisible(cat.id, 0);
+      await toggleVisible(cat.id, 0, true);
       await saveOrder(newFullList);
       uni.showToast({ title: "已隐藏", icon: "none" });
     } catch {
       uni.showToast({ title: "操作失败", icon: "error" });
     }
   } else {
-    const otherHidden = hiddenCategoryList.value.filter((c) => c.id !== cat.id);
+    const otherHidden = hiddenCategoryList.value.filter(
+      (c) => !isSameId(c.id, cat.id),
+    );
     const updatedCat = { ...cat, visible: 1 };
     const newFullList = [...visibleCategoryList.value, updatedCat, ...otherHidden];
     categories.value[currentTab.value] = newFullList;
 
     try {
-      await toggleVisible(cat.id, 1);
+      await toggleVisible(cat.id, 1, true);
       await saveOrder(newFullList);
       uni.showToast({ title: "已恢复显示", icon: "none" });
     } catch {

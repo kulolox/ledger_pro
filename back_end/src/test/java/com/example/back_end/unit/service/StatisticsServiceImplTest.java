@@ -4,19 +4,26 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
+import com.baomidou.mybatisplus.core.MybatisConfiguration;
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import com.example.back_end.common.BizException;
+import com.example.back_end.config.BoundedTtlCache;
 import com.example.back_end.dto.response.StatisticsResponse;
 import com.example.back_end.dto.response.TrendResponse;
 import com.example.back_end.entity.AccountBook;
 import com.example.back_end.entity.Transaction;
 import com.example.back_end.mapper.AccountBookMapper;
 import com.example.back_end.mapper.TransactionMapper;
+import com.example.back_end.service.BookCacheVersionService;
+import com.example.back_end.service.BookOwnershipGuard;
 import com.example.back_end.service.impl.StatisticsServiceImpl;
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.YearMonth;
 import java.util.Collections;
 import java.util.List;
-import java.util.Map;
+import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -24,6 +31,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.cache.support.SimpleCacheManager;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.test.util.ReflectionTestUtils;
@@ -38,11 +46,24 @@ class StatisticsServiceImplTest {
     @Mock
     AccountBookMapper accountBookMapper;
 
+    BookOwnershipGuard bookOwnershipGuard;
+    BookCacheVersionService cacheVersionService;
+    SimpleCacheManager cacheManager;
     StatisticsServiceImpl service;
 
     @BeforeEach
     void setUp() {
-        service = new StatisticsServiceImpl(accountBookMapper);
+        TableInfoHelper.initTableInfo(new MapperBuilderAssistant(new MybatisConfiguration(), ""), AccountBook.class);
+
+        cacheManager = new SimpleCacheManager();
+        cacheManager.setCaches(List.of(
+                new BoundedTtlCache("statistics", Duration.ofMinutes(30), 100),
+                new BoundedTtlCache("ownedBooks", Duration.ofMinutes(30), 100)));
+        cacheManager.initializeCaches();
+
+        bookOwnershipGuard = new BookOwnershipGuard(accountBookMapper, cacheManager);
+        cacheVersionService = new BookCacheVersionService();
+        service = new StatisticsServiceImpl(bookOwnershipGuard, cacheVersionService, cacheManager);
         ReflectionTestUtils.setField(service, "baseMapper", transactionMapper);
         ReflectionTestUtils.setField(service, "entityClass", Transaction.class);
 
@@ -87,6 +108,13 @@ class StatisticsServiceImplTest {
         SecurityContextHolder.clearContext();
     }
 
+    private void stubOwnedBook(Long bookId) {
+        AccountBook book = new AccountBook();
+        book.setId(bookId);
+        book.setOwnerId(1L);
+        when(accountBookMapper.selectList(any(LambdaQueryWrapper.class))).thenReturn(List.of(book));
+    }
+
     @Test
     @DisplayName("monthly: 月份格式不正确时抛出异常")
     void monthly_invalidMonthFormat_throwsException() {
@@ -100,59 +128,48 @@ class StatisticsServiceImplTest {
     @Test
     @DisplayName("monthly: 账本不存在或无权访问时抛出异常")
     void monthly_unauthorizedBook_throwsException() {
-        when(accountBookMapper.selectById(100L)).thenReturn(null);
+        when(accountBookMapper.selectList(any(LambdaQueryWrapper.class))).thenReturn(List.of());
         BizException ex = assertThrows(BizException.class, () -> service.monthly(100L, "2026-07"));
         assertEquals("无权访问该账本", ex.getMessage());
-
-        AccountBook otherBook = new AccountBook();
-        otherBook.setId(100L);
-        otherBook.setOwnerId(999L);
-        when(accountBookMapper.selectById(100L)).thenReturn(otherBook);
-        BizException ex2 = assertThrows(BizException.class, () -> service.monthly(100L, "2026-07"));
-        assertEquals("无权访问该账本", ex2.getMessage());
     }
 
     @Test
-    @DisplayName("monthly: 正常分类聚合统计")
-    void monthly_success() {
-        AccountBook book = new AccountBook();
-        book.setId(100L);
-        book.setOwnerId(1L);
-        when(accountBookMapper.selectById(100L)).thenReturn(book);
+    @DisplayName("monthly: 正常分类聚合统计，并命中版本号缓存；版本递增后自动失效")
+    void monthly_successAndVersionedCache() {
+        stubOwnedBook(100L);
 
-        Map<String, Object> expenseRow = Map.of(
-                "type", 0,
-                "category_id", 10L,
-                "total", 3500L,
-                "count", 2L);
-
-        Map<String, Object> incomeRow = Map.of(
-                "type", 1,
-                "category_id", 20L,
-                "total", 10000L,
-                "count", 1L);
+        var expenseRow = new TransactionMapper.CategoryTypeSumRow(0, 10L, 3500L, 2L);
+        var incomeRow = new TransactionMapper.CategoryTypeSumRow(1, 20L, 10000L, 1L);
 
         when(transactionMapper.sumByCategoryAndType(eq(100L), any(LocalDateTime.class), any(LocalDateTime.class)))
                 .thenReturn(List.of(expenseRow, incomeRow));
 
-        StatisticsResponse res = service.monthly(100L, "2026-07");
-        assertNotNull(res);
-        assertEquals(3500L, res.total_expense());
-        assertEquals(10000L, res.total_income());
-        assertEquals(1, res.expense_by_category().size());
-        assertEquals(10L, res.expense_by_category().get(0).category_id());
-        assertEquals(1, res.income_by_category().size());
-        assertEquals(20L, res.income_by_category().get(0).category_id());
+        StatisticsResponse res1 = service.monthly(100L, "2026-07");
+        StatisticsResponse res2 = service.monthly(100L, "2026-07");
+
+        assertNotNull(res1);
+        assertEquals(3500L, res1.total_expense());
+        assertEquals(10000L, res1.total_income());
+        assertEquals(1, res1.expense_by_category().size());
+        assertEquals(10L, res1.expense_by_category().get(0).category_id());
+        assertEquals(1, res1.income_by_category().size());
+        assertEquals(20L, res1.income_by_category().get(0).category_id());
+        assertEquals(res1, res2);
+
+        // 连续两次调用仅查 1 次 DB（且账本归属校验也被缓存，仅查 1 次）
+        verify(transactionMapper, times(1)).sumByCategoryAndType(eq(100L), any(), any());
+        verify(accountBookMapper, times(1)).selectList(any(LambdaQueryWrapper.class));
+
+        // 写操作递增账本版本后，下一次统计自动回源刷新
+        cacheVersionService.bump(1L, 100L);
+        service.monthly(100L, "2026-07");
+        verify(transactionMapper, times(2)).sumByCategoryAndType(eq(100L), any(), any());
     }
 
     @Test
     @DisplayName("monthly: 无数据时正确返回全0统计")
     void monthly_emptyData_returnsZeros() {
-        AccountBook book = new AccountBook();
-        book.setId(100L);
-        book.setOwnerId(1L);
-        when(accountBookMapper.selectById(100L)).thenReturn(book);
-
+        stubOwnedBook(100L);
         when(transactionMapper.sumByCategoryAndType(eq(100L), any(LocalDateTime.class), any(LocalDateTime.class)))
                 .thenReturn(Collections.emptyList());
 
@@ -177,22 +194,9 @@ class StatisticsServiceImplTest {
     @Test
     @DisplayName("yearly: 正常按年分类聚合统计")
     void yearly_success() {
-        AccountBook book = new AccountBook();
-        book.setId(100L);
-        book.setOwnerId(1L);
-        when(accountBookMapper.selectById(100L)).thenReturn(book);
-
-        Map<String, Object> expenseRow = Map.of(
-                "type", 0,
-                "category_id", 10L,
-                "total", 50000L,
-                "count", 15L);
-
-        Map<String, Object> incomeRow = Map.of(
-                "type", 1,
-                "category_id", 20L,
-                "total", 120000L,
-                "count", 12L);
+        stubOwnedBook(100L);
+        var expenseRow = new TransactionMapper.CategoryTypeSumRow(0, 10L, 50000L, 15L);
+        var incomeRow = new TransactionMapper.CategoryTypeSumRow(1, 20L, 120000L, 12L);
 
         when(transactionMapper.sumByCategoryAndType(eq(100L), any(LocalDateTime.class), any(LocalDateTime.class)))
                 .thenReturn(List.of(expenseRow, incomeRow));
@@ -211,13 +215,9 @@ class StatisticsServiceImplTest {
     @Test
     @DisplayName("trend: 正确生成连续月份趋势数据")
     void trend_success() {
-        AccountBook book = new AccountBook();
-        book.setId(100L);
-        book.setOwnerId(1L);
-        when(accountBookMapper.selectById(100L)).thenReturn(book);
-
+        stubOwnedBook(100L);
         String currentYm = YearMonth.now().toString();
-        Map<String, Object> row = Map.of("ym", currentYm, "type", 0, "total", 5000L);
+        var row = new TransactionMapper.MonthlyTypeSumRow(currentYm, 0, 5000L);
 
         when(transactionMapper.sumByMonthAndType(eq(100L), any(LocalDateTime.class), any(LocalDateTime.class)))
                 .thenReturn(List.of(row));

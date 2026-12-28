@@ -25,8 +25,7 @@ CREATE TABLE `user` (
   `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
   `deleted` TINYINT NOT NULL DEFAULT 0 COMMENT '逻辑删除: 0未删 1已删',
   PRIMARY KEY (`id`),
-  UNIQUE KEY `uk_email` (`email`),
-  KEY `idx_phone` (`phone`)
+  UNIQUE KEY `uk_email` (`email`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='用户基础表';
 
 -- ------------------------------------------------------------
@@ -43,7 +42,8 @@ CREATE TABLE `account_book` (
   `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
   `deleted` TINYINT NOT NULL DEFAULT 0 COMMENT '逻辑删除: 0未删 1已删',
   PRIMARY KEY (`id`),
-  KEY `idx_owner_id` (`owner_id`)
+  -- 覆盖索引：支持按 owner_id + deleted 直接扫描主键 id，无需回表
+  KEY `idx_owner_deleted` (`owner_id`, `deleted`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='账本表';
 
 -- ------------------------------------------------------------
@@ -64,7 +64,8 @@ CREATE TABLE `account` (
   `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
   `deleted` TINYINT NOT NULL DEFAULT 0 COMMENT '逻辑删除: 0未删 1已删',
   PRIMARY KEY (`id`),
-  KEY `idx_book_id` (`book_id`)
+  -- 消除按 book_id 查询并按 sort_order 排序时的 Using filesort
+  KEY `idx_book_del_sort` (`book_id`, `deleted`, `sort_order`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='资产账户表';
 
 -- ------------------------------------------------------------
@@ -126,8 +127,9 @@ CREATE TABLE `user_category` (
   `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
   `deleted` TINYINT NOT NULL DEFAULT 0 COMMENT '逻辑删除: 0未删 1已删',
   PRIMARY KEY (`id`),
-  KEY `idx_user_id` (`user_id`),
-  KEY `idx_user_type` (`user_id`, `type`, `deleted`)
+  -- 消除 listAll / nextSortOrder 的 Using filesort
+  KEY `idx_user_del_sort` (`user_id`, `deleted`, `sort_order`),
+  KEY `idx_user_del_type_sort` (`user_id`, `deleted`, `type`, `sort_order`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='用户独立分类表';
 
 -- ------------------------------------------------------------
@@ -143,16 +145,16 @@ CREATE TABLE `transaction` (
   `to_account_id` BIGINT DEFAULT NULL COMMENT '转入资产账户ID (转账时必填)',
   `category_id` BIGINT DEFAULT NULL COMMENT '分类ID (对应 user_category.id)',
   `trans_time` DATETIME NOT NULL COMMENT '交易发生时间 (精确到秒)',
-  `remark` VARCHAR(255) NOT NULL DEFAULT '' COMMENT '交易备注说明',
+  `remark` VARCHAR(500) NOT NULL DEFAULT '' COMMENT '交易备注说明',
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '记录录入时间',
   `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
   `deleted` TINYINT NOT NULL DEFAULT 0 COMMENT '逻辑删除: 0未删 1已删',
   PRIMARY KEY (`id`),
-  -- 核心组合索引：账本隔离 + 软删除 + 时间范围聚合查询
-  KEY `idx_book_del_time` (`book_id`, `deleted`, `trans_time`),
-  -- 账户与分类筛选索引：用于资产分析与分类报表加速
+  -- 核心覆盖索引：兼顾列表时间倒序查询与月/年/趋势聚合统计（Using index 零回表）
+  KEY `idx_book_del_time_cover` (`book_id`, `deleted`, `trans_time`, `type`, `category_id`, `amount`),
+  -- 账户与分类租户覆盖索引：(category_id, book_id, deleted) 既保证分类统计/迁移走 Using index，又避免与 idx_book_del_time_cover 前缀冲突误导优化器
   KEY `idx_account_id` (`account_id`),
-  KEY `idx_category_id` (`category_id`)
+  KEY `idx_cat_book_del` (`category_id`, `book_id`, `deleted`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='记账交易流水表';
 
 -- ------------------------------------------------------------

@@ -19,6 +19,8 @@ import com.example.back_end.mapper.AccountBookMapper;
 import com.example.back_end.mapper.CategoryMapper;
 import com.example.back_end.mapper.TransactionMapper;
 import com.example.back_end.mapper.UserCategoryMapper;
+import com.example.back_end.service.BookCacheVersionService;
+import com.example.back_end.service.BookOwnershipGuard;
 import com.example.back_end.service.impl.UserCategoryServiceImpl;
 import java.util.Collections;
 import java.util.List;
@@ -28,8 +30,6 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
-import org.mockito.ArgumentCaptor;
-import org.mockito.Captor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.cache.Cache;
@@ -60,9 +60,8 @@ class UserCategoryServiceImplTest {
     @Mock
     Cache cache;
 
-    @Captor
-    ArgumentCaptor<UserCategory> categoryCaptor;
-
+    BookOwnershipGuard bookOwnershipGuard;
+    BookCacheVersionService cacheVersionService;
     UserCategoryServiceImpl service;
 
     @BeforeEach
@@ -71,7 +70,10 @@ class UserCategoryServiceImplTest {
         TableInfoHelper.initTableInfo(new MapperBuilderAssistant(new MybatisConfiguration(), ""), AccountBook.class);
         TableInfoHelper.initTableInfo(new MapperBuilderAssistant(new MybatisConfiguration(), ""), UserCategory.class);
 
-        service = new UserCategoryServiceImpl(categoryMapper, transactionMapper, accountBookMapper, cacheManager);
+        bookOwnershipGuard = new BookOwnershipGuard(accountBookMapper, null);
+        cacheVersionService = new BookCacheVersionService();
+        service = new UserCategoryServiceImpl(
+                categoryMapper, transactionMapper, bookOwnershipGuard, cacheVersionService, cacheManager);
         ReflectionTestUtils.setField(service, "baseMapper", userCategoryMapper);
         ReflectionTestUtils.setField(service, "entityClass", UserCategory.class);
         ReflectionTestUtils.setField(service, "mapperClass", UserCategoryMapper.class);
@@ -262,6 +264,17 @@ class UserCategoryServiceImplTest {
     }
 
     @Test
+    @DisplayName("reorder: 单条批量 SQL 更新排序而非 N 次循环 UPDATE")
+    void reorder_usesSingleBatchSql() {
+        when(cacheManager.getCache("categories")).thenReturn(cache);
+        service.reorder(List.of(10L, 20L, 30L));
+
+        verify(userCategoryMapper, times(1)).batchUpdateSortOrder(1L, List.of(10L, 20L, 30L));
+        verify(userCategoryMapper, never()).update(any(), any());
+        verify(cache).evict(1L);
+    }
+
+    @Test
     @DisplayName("delete: 系统分类禁止删除")
     void delete_systemCategory_forbidden() {
         UserCategory systemCat = new UserCategory();
@@ -332,7 +345,7 @@ class UserCategoryServiceImplTest {
     }
 
     @Test
-    @DisplayName("delete: 有账单且选择迁移归档成功")
+    @DisplayName("delete: 有账单且选择迁移归档成功，仅递增本租户账本版本号而非清空全局缓存")
     void delete_withTransactions_migrate_success() {
         UserCategory customCat = new UserCategory();
         customCat.setId(22L);
@@ -351,13 +364,17 @@ class UserCategoryServiceImplTest {
         book.setId(100L);
         when(accountBookMapper.selectList(any(LambdaQueryWrapper.class))).thenReturn(List.of(book));
         when(transactionMapper.selectCount(any(LambdaQueryWrapper.class))).thenReturn(5L);
-        when(cacheManager.getCache("transactions")).thenReturn(cache);
+
+        long vBefore = cacheVersionService.getVersion(1L, 100L);
+        long otherTenantBefore = cacheVersionService.getVersion(2L, 200L);
 
         service.delete(22L, 33L, false);
 
         verify(transactionMapper).update(any(Transaction.class), any(LambdaUpdateWrapper.class));
         verify(userCategoryMapper).deleteById(22L);
-        verify(cache).clear();
+        assertEquals(vBefore + 1, cacheVersionService.getVersion(1L, 100L));
+        assertEquals(otherTenantBefore, cacheVersionService.getVersion(2L, 200L));
+        verify(cache, never()).clear();
     }
 
     @Test
@@ -374,12 +391,13 @@ class UserCategoryServiceImplTest {
         book.setId(100L);
         when(accountBookMapper.selectList(any(LambdaQueryWrapper.class))).thenReturn(List.of(book));
         when(transactionMapper.selectCount(any(LambdaQueryWrapper.class))).thenReturn(8L);
-        when(cacheManager.getCache("transactions")).thenReturn(cache);
+
+        long vBefore = cacheVersionService.getVersion(1L, 100L);
 
         service.delete(22L, null, true);
 
         verify(transactionMapper).delete(any(LambdaQueryWrapper.class));
         verify(userCategoryMapper).deleteById(22L);
-        verify(cache).clear();
+        assertEquals(vBefore + 1, cacheVersionService.getVersion(1L, 100L));
     }
 }

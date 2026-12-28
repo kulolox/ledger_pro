@@ -1,17 +1,22 @@
 package com.example.back_end.unit.service;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
+import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import com.example.back_end.common.BizException;
 import com.example.back_end.dto.response.AccountResponse;
 import com.example.back_end.entity.Account;
 import com.example.back_end.entity.AccountBook;
 import com.example.back_end.mapper.AccountBookMapper;
 import com.example.back_end.mapper.AccountMapper;
+import com.example.back_end.service.BookOwnershipGuard;
 import com.example.back_end.service.impl.AccountServiceImpl;
 import java.util.List;
+import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -33,11 +38,14 @@ class AccountServiceImplTest {
     @Mock
     AccountBookMapper accountBookMapper;
 
+    BookOwnershipGuard bookOwnershipGuard;
     AccountServiceImpl service;
 
     @BeforeEach
     void setUp() {
-        service = new AccountServiceImpl(accountBookMapper);
+        TableInfoHelper.initTableInfo(new MapperBuilderAssistant(new MybatisConfiguration(), ""), AccountBook.class);
+        bookOwnershipGuard = new BookOwnershipGuard(accountBookMapper, null);
+        service = new AccountServiceImpl(bookOwnershipGuard, null);
         ReflectionTestUtils.setField(service, "baseMapper", accountMapper);
         ReflectionTestUtils.setField(service, "entityClass", Account.class);
 
@@ -92,7 +100,7 @@ class AccountServiceImplTest {
     @Test
     @DisplayName("listByBookId: 账本不存在时抛出 BizException")
     void listByBookId_bookNotFound_throwsException() {
-        when(accountBookMapper.selectById(100L)).thenReturn(null);
+        when(accountBookMapper.selectList(any(LambdaQueryWrapper.class))).thenReturn(List.of());
 
         BizException ex = assertThrows(BizException.class, () -> service.listByBookId(100L));
         assertEquals("无权访问该账本", ex.getMessage());
@@ -101,10 +109,10 @@ class AccountServiceImplTest {
     @Test
     @DisplayName("listByBookId: 账本不属于当前用户时抛出 BizException")
     void listByBookId_notOwner_throwsException() {
-        AccountBook book = new AccountBook();
-        book.setId(100L);
-        book.setOwnerId(2L); // Different owner
-        when(accountBookMapper.selectById(100L)).thenReturn(book);
+        AccountBook otherBook = new AccountBook();
+        otherBook.setId(999L);
+        otherBook.setOwnerId(1L);
+        when(accountBookMapper.selectList(any(LambdaQueryWrapper.class))).thenReturn(List.of(otherBook));
 
         BizException ex = assertThrows(BizException.class, () -> service.listByBookId(100L));
         assertEquals("无权访问该账本", ex.getMessage());
@@ -116,7 +124,7 @@ class AccountServiceImplTest {
         AccountBook book = new AccountBook();
         book.setId(100L);
         book.setOwnerId(1L);
-        when(accountBookMapper.selectById(100L)).thenReturn(book);
+        when(accountBookMapper.selectList(any(LambdaQueryWrapper.class))).thenReturn(List.of(book));
 
         Account a1 = new Account();
         a1.setId(10L);

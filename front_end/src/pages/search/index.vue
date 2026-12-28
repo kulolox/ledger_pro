@@ -300,12 +300,13 @@ import TransactionDetailModal from "@/components/TransactionDetailModal.vue";
 import TransactionEditor from "@/components/TransactionEditor.vue";
 import { useCategories } from "@/stores/categoryStore";
 import { useTransactions } from "@/stores/transactionStore";
+import { useBooks } from "@/stores/bookStore";
 import { useTheme, syncThemeFromStorage } from "@/stores/themeStore";
 import { isLoggedIn, getCurrentBookId } from "@/utils/storage";
-import { formatCents, formatWeekday } from "@/utils/format";
+import { formatCents } from "@/utils/format";
+import { isSameId } from "@/types/domain";
 import {
   searchTransactions,
-  getAccountBooks,
   type SearchParams,
   type AccountBook,
 } from "@/api/common";
@@ -318,6 +319,7 @@ const {
   categories,
 } = useCategories();
 const { transactions } = useTransactions();
+const { loadBooks } = useBooks();
 const { themeMode } = useTheme();
 
 const keyword = ref("");
@@ -622,12 +624,12 @@ function fallbackLocalSearch() {
       return false;
     if (
       selectedCategoryId.value !== undefined &&
-      String(tx.category_id) !== String(selectedCategoryId.value)
+      !isSameId(tx.category_id, selectedCategoryId.value)
     )
       return false;
     if (
       selectedBookId.value !== undefined &&
-      tx.book_id !== selectedBookId.value
+      !isSameId(tx.book_id, selectedBookId.value)
     )
       return false;
     if (dateFrom.value && tx.trans_time.substring(0, 10) < dateFrom.value)
@@ -683,7 +685,7 @@ onShow(async () => {
   }
   loadCategories();
   try {
-    books.value = await getAccountBooks();
+    books.value = await loadBooks();
   } catch {}
   initDates();
 });

@@ -1,5 +1,6 @@
 package com.example.back_end.utils;
 
+import com.example.back_end.common.BizException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -26,12 +27,15 @@ public class RsaUtils {
 
     private final KeyPair keyPair;
     private final OAEPParameterSpec oaepSpec;
+    private final String publicKeyBase64;
 
     public RsaUtils() {
         try {
             this.oaepSpec =
                     new OAEPParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA256, PSource.PSpecified.DEFAULT);
             this.keyPair = loadOrGenerateKeyPair();
+            this.publicKeyBase64 =
+                    Base64.getEncoder().encodeToString(this.keyPair.getPublic().getEncoded());
         } catch (Exception e) {
             throw new RuntimeException("Failed to initialize RSA key pair", e);
         }
@@ -56,7 +60,7 @@ public class RsaUtils {
     }
 
     public String getPublicKeyBase64() {
-        return Base64.getEncoder().encodeToString(keyPair.getPublic().getEncoded());
+        return publicKeyBase64;
     }
 
     public String decrypt(String encryptedBase64) {
@@ -66,7 +70,7 @@ public class RsaUtils {
             byte[] decrypted = cipher.doFinal(Base64.getDecoder().decode(encryptedBase64));
             return new String(decrypted, StandardCharsets.UTF_8);
         } catch (Exception e) {
-            throw new RuntimeException("Failed to decrypt password: " + e.toString(), e);
+            throw new BizException(400, "加密密钥已失效，请重试");
         }
     }
 }

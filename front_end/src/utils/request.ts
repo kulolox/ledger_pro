@@ -1,6 +1,6 @@
 /**
  * API请求封装
- * 基于uni.request实现，支持GET、POST方法，包含全局错误拦截
+ * 基于uni.request实现，统一收口 Token 注入、401 无感刷新、静默后台请求与错误拦截
  */
 
 // 扩展Error类型
@@ -14,12 +14,29 @@ declare global {
 // 请求配置接口
 interface RequestConfig {
   url: string;
-  method?: "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "OPTIONS" | "HEAD" | "TRACE" | "CONNECT";
+  method?:
+    | "GET"
+    | "POST"
+    | "PUT"
+    | "DELETE"
+    | "PATCH"
+    | "OPTIONS"
+    | "HEAD"
+    | "TRACE"
+    | "CONNECT";
   data?: Record<string, any>;
   header?: Record<string, string>;
   timeout?: number;
   showLoading?: boolean;
   loadingText?: string;
+  /** 静默模式：不弹 Toast、不跳登录、直接透出错误，供离线同步与后台轮询复用 */
+  silent?: boolean;
+  /** 仅抑制全局错误 Toast，保留 401 刷新/跳转行为 */
+  suppressErrorToast?: boolean;
+  /** 是否在 GET 请求中追加 _t 时间戳禁用缓存（默认关闭以支持 ETag / 304） */
+  cacheBust?: boolean;
+  /** 返回原始响应对象 { statusCode, data, header }（用于 304/ETag 等协议处理） */
+  returnFullResponse?: boolean;
   _retry?: boolean;
 }
 
@@ -30,18 +47,13 @@ interface ResponseData<T = any> {
   message: string;
 }
 
-// 请求拦截器类型
 type RequestInterceptor = (
   config: RequestConfig,
 ) => RequestConfig | Promise<RequestConfig>;
 
-// 响应拦截器类型
 type ResponseInterceptor = (response: any) => any;
-
-// 错误拦截器类型
 type ErrorInterceptor = (error: any) => any;
 
-// 拦截器管理
 class InterceptorManager<T> {
   private interceptors: Array<T> = [];
 
@@ -103,13 +115,22 @@ export const tryRefreshToken = async (): Promise<boolean> => {
   return refreshPromise;
 };
 
-// 获取环境变量
 const getEnv = (key: string): string => {
   // @ts-ignore
   return import.meta.env?.[key] || "";
 };
 
-// 请求实例类
+const AUTH_NO_REFRESH_PATHS = [
+  "/api/v1/auth/login",
+  "/api/v1/auth/register",
+  "/api/v1/auth/reset-password",
+  "/api/v1/auth/refresh",
+];
+
+function isAuthCredentialEndpoint(url: string): boolean {
+  return AUTH_NO_REFRESH_PATHS.some((p) => url.includes(p));
+}
+
 class Request {
   private baseURL: string;
   private timeout: number;
@@ -124,73 +145,60 @@ class Request {
     this.responseInterceptors = new InterceptorManager();
     this.errorInterceptors = new InterceptorManager();
 
-    // 添加默认请求拦截器
-    this.requestInterceptors.use((config) => {
-      // 添加token
+    this.requestInterceptors.use((reqConfig) => {
       const token = uni.getStorageSync("token");
       if (token) {
-        config.header = {
-          ...config.header,
+        reqConfig.header = {
+          ...reqConfig.header,
           Authorization: `Bearer ${token}`,
         };
       }
 
-      // 添加时间戳防止缓存
-      if (config.method === "GET") {
-        config.data = {
-          ...config.data,
+      if (reqConfig.method === "GET" && reqConfig.cacheBust === true) {
+        reqConfig.data = {
+          ...reqConfig.data,
           _t: Date.now(),
         };
       }
 
-      return config;
+      return reqConfig;
     });
 
-    // 添加默认响应拦截器
     this.responseInterceptors.use((response) => {
       const { statusCode, data } = response;
 
-      // HTTP状态码检查
       if (statusCode >= 200 && statusCode < 300) {
-        // 业务状态码检查
-        if (data.code === 0 || data.code === 200) {
-          return data.data;
-        } else {
-          // 业务错误
-          const error = new Error(data.message || "请求失败") as Error & {
-            code: number;
-          };
-          error.name = "BusinessError";
-          error.code = data.code;
-          throw error;
+        if (data?.code === 0 || data?.code === 200) {
+          return data.data ?? data;
         }
-      } else {
-        // HTTP错误
-        const error = new Error(`HTTP错误: ${statusCode}`) as Error & {
-          statusCode: number;
+        const error = new Error(data?.message || "请求失败") as Error & {
+          code: number;
         };
-        error.name = "HttpError";
-        error.statusCode = statusCode;
+        error.name = "BusinessError";
+        error.code = data?.code;
         throw error;
       }
+
+      const error = new Error(`HTTP错误: ${statusCode}`) as Error & {
+        statusCode: number;
+      };
+      error.name = "HttpError";
+      error.statusCode = statusCode;
+      throw error;
     });
 
-    // 添加默认错误拦截器
     this.errorInterceptors.use((error) => {
       console.error("请求错误:", error);
 
-      // 处理不同类型的错误
       if (error.name === "BusinessError") {
-        // 业务错误
-        uni.showToast({
-          title: error.message || "操作失败",
-          icon: "none",
-          duration: 2000,
-        });
-
-        // 特殊业务码处理
-        if (error.code === 401) {
-          // token过期，跳转登录
+        if (!error._suppressToast) {
+          uni.showToast({
+            title: error.message || "操作失败",
+            icon: "none",
+            duration: 2000,
+          });
+        }
+        if (error.code === 401 && !error._skipAuthRedirect) {
           uni.removeStorageSync("token");
           uni.removeStorageSync("refreshToken");
           uni.reLaunch({
@@ -198,22 +206,20 @@ class Request {
           });
         }
       } else if (error.name === "HttpError") {
-        // HTTP错误
-        if (error.statusCode === 401) {
+        if (error.statusCode === 401 && !error._skipAuthRedirect) {
           uni.removeStorageSync("token");
           uni.removeStorageSync("refreshToken");
           uni.reLaunch({
             url: "/pages/login/index",
           });
-        } else {
+        } else if (!error._suppressToast) {
           uni.showToast({
             title: `网络错误: ${error.statusCode}`,
             icon: "none",
             duration: 2000,
           });
         }
-      } else {
-        // 网络错误或其他错误
+      } else if (!error._suppressToast) {
         uni.showToast({
           title: error.message || "网络请求失败",
           icon: "none",
@@ -221,51 +227,35 @@ class Request {
         });
       }
 
-      return Promise.reject(error);
+      return error;
     });
   }
 
-  /**
-   * 设置基础URL
-   */
   setBaseURL(baseURL: string): void {
     this.baseURL = baseURL;
   }
 
-  /**
-   * 设置超时时间
-   */
   setTimeout(timeout: number): void {
     this.timeout = timeout;
   }
 
-  /**
-   * 添加请求拦截器
-   */
   addRequestInterceptor(interceptor: RequestInterceptor): void {
     this.requestInterceptors.use(interceptor);
   }
 
-  /**
-   * 添加响应拦截器
-   */
   addResponseInterceptor(interceptor: ResponseInterceptor): void {
     this.responseInterceptors.use(interceptor);
   }
 
-  /**
-   * 添加错误拦截器
-   */
   addErrorInterceptor(interceptor: ErrorInterceptor): void {
     this.errorInterceptors.use(interceptor);
   }
 
   /**
-   * 通用请求方法
+   * 通用请求方法（公开供 sync / categoryStore 复用，消除重复 uni.request 与 401 刷新封装）
    */
-  private async request<T = any>(config: RequestConfig): Promise<T> {
-    // 显示loading
-    if (config.showLoading === true) {
+  async request<T = any>(config: RequestConfig): Promise<T> {
+    if (config.showLoading === true && !config.silent) {
       uni.showLoading({
         title: config.loadingText || "加载中...",
         mask: true,
@@ -273,16 +263,13 @@ class Request {
     }
 
     try {
-      // 执行请求拦截器
-      let requestConfig = { ...config };
+      let requestConfig: RequestConfig = { ...config };
       for (const interceptor of this.requestInterceptors.getInterceptors()) {
         requestConfig = await interceptor(requestConfig);
       }
 
-      // 构建完整URL
       const url = this.baseURL + requestConfig.url;
 
-      // 发起请求
       const response = await new Promise<any>((resolve, reject) => {
         uni.request({
           url,
@@ -295,7 +282,16 @@ class Request {
         });
       });
 
-      // 执行响应拦截器
+      if (requestConfig.returnFullResponse) {
+        if (response.statusCode === 401) {
+          const error = new Error("HTTP 401") as Error & { statusCode: number };
+          error.name = "HttpError";
+          error.statusCode = 401;
+          throw error;
+        }
+        return response as T;
+      }
+
       let result = response;
       for (const interceptor of this.responseInterceptors.getInterceptors()) {
         result = interceptor(result);
@@ -304,34 +300,58 @@ class Request {
       return result as T;
     } catch (error) {
       const err: any = error;
-      const is401 = err?.code === 401 || err?.statusCode === 401;
-      if (is401 && !config._retry) {
+      const isAuthApi = isAuthCredentialEndpoint(config.url);
+      const is401 =
+        err?.code === 401 ||
+        err?.statusCode === 401 ||
+        err?.message?.includes("401");
+      if (is401 && !config._retry && !isAuthApi) {
         const refreshed = await tryRefreshToken();
         if (refreshed) {
-          return this.request({ ...config, _retry: true });
+          return this.request<T>({ ...config, _retry: true });
         }
-        uni.removeStorageSync("token");
-        uni.removeStorageSync("refreshToken");
+        if (!config.silent) {
+          uni.removeStorageSync("token");
+          uni.removeStorageSync("refreshToken");
+        }
       }
 
-      // 执行错误拦截器
-      let result = error;
+      if (config.silent) {
+        throw error;
+      }
+
+      if (err && typeof err === "object") {
+        if (config.suppressErrorToast) {
+          err._suppressToast = true;
+        }
+        if (isAuthApi) {
+          err._skipAuthRedirect = true;
+        }
+      }
+
+      // 解包错误拦截器返回值，确保调用方 catch(e) 拿到真正的 Error（含 e.message）而非嵌套 Promise
+      let result: any = error;
       for (const interceptor of this.errorInterceptors.getInterceptors()) {
-        result = interceptor(result);
+        const next = interceptor(result);
+        if (next && typeof next.then === "function") {
+          try {
+            result = await next;
+          } catch (unwrapped) {
+            result = unwrapped;
+          }
+        } else if (next !== undefined) {
+          result = next;
+        }
       }
 
-      return Promise.reject(result);
+      throw result;
     } finally {
-      // 隐藏loading
-      if (config.showLoading === true) {
+      if (config.showLoading === true && !config.silent) {
         uni.hideLoading();
       }
     }
   }
 
-  /**
-   * GET请求
-   */
   get<T = any>(
     url: string,
     data?: Record<string, any>,
@@ -345,9 +365,6 @@ class Request {
     });
   }
 
-  /**
-   * POST请求
-   */
   post<T = any>(
     url: string,
     data?: Record<string, any>,
@@ -361,9 +378,6 @@ class Request {
     });
   }
 
-  /**
-   * PUT请求
-   */
   put<T = any>(
     url: string,
     data?: Record<string, any>,
@@ -377,9 +391,6 @@ class Request {
     });
   }
 
-  /**
-   * DELETE请求
-   */
   delete<T = any>(
     url: string,
     data?: Record<string, any>,
@@ -393,9 +404,6 @@ class Request {
     });
   }
 
-  /**
-   * PATCH请求
-   */
   patch<T = any>(
     url: string,
     data?: Record<string, any>,
@@ -409,15 +417,15 @@ class Request {
     });
   }
 
-  /**
-   * 文件下载（导出）
-   */
   async download(url: string, params?: Record<string, any>): Promise<void> {
     const token = uni.getStorageSync("token");
     const query = params
       ? "?" +
         Object.entries(params)
-          .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`)
+          .map(
+            ([k, v]) =>
+              `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`,
+          )
           .join("&")
       : "";
     const fullUrl = this.baseURL + url + query;
@@ -445,7 +453,9 @@ class Request {
     const contentDisposition = response.headers.get("Content-Disposition");
     let filename = "download";
     if (contentDisposition) {
-      const match = contentDisposition.match(/filename\*?=(?:UTF-8'')?([^;\s]+)/);
+      const match = contentDisposition.match(
+        /filename\*?=(?:UTF-8'')?([^;\s]+)/,
+      );
       if (match) {
         filename = decodeURIComponent(match[1]);
       }
@@ -461,9 +471,6 @@ class Request {
     URL.revokeObjectURL(blobUrl);
   }
 
-  /**
-   * 文件上传（导入）
-   */
   upload<T = any>(
     url: string,
     filePath: string,
@@ -497,13 +504,11 @@ class Request {
   }
 }
 
-// 创建默认实例
 const request = new Request({
   baseURL: getEnv("VITE_API_BASE_URL"),
   timeout: 30000,
 });
 
-// 导出实例和类与环境变量获取工具
 export const getApiBaseUrl = (): string => getEnv("VITE_API_BASE_URL");
 export default request;
 export { Request, type RequestConfig, type ResponseData };

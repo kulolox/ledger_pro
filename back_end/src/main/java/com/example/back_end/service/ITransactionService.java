@@ -3,6 +3,7 @@ package com.example.back_end.service;
 import com.baomidou.mybatisplus.extension.service.IService;
 import com.example.back_end.dto.request.BatchCreateRequest;
 import com.example.back_end.dto.request.BatchDeleteRequest;
+import com.example.back_end.dto.request.BatchUpdateRequest;
 import com.example.back_end.dto.request.TransactionRequest;
 import com.example.back_end.dto.response.TransactionListResponse;
 import com.example.back_end.dto.response.TransactionResponse;
@@ -19,6 +20,8 @@ public interface ITransactionService extends IService<Transaction> {
     void delete(Long id);
 
     Map<String, Object> createBatch(BatchCreateRequest body);
+
+    Map<String, Object> updateBatch(BatchUpdateRequest body);
 
     int batchDelete(BatchDeleteRequest body);
 
