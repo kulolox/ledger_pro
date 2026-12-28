@@ -42,25 +42,17 @@ const globalStubs = {
   },
 };
 
-describe("TransactionEditor.vue keyboard-aligned remark bar", () => {
-  let kbListener: ((res: { height: number }) => void) | null = null;
-
+describe("TransactionEditor.vue raised static remark bar", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    kbListener = null;
     (globalThis as any).uni = {
       showToast: vi.fn(),
       vibrateShort: vi.fn(),
       hideKeyboard: vi.fn(),
-      onKeyboardHeightChange: vi.fn((cb: (res: { height: number }) => void) => {
-        kbListener = cb;
-      }),
-      offKeyboardHeightChange: vi.fn(),
-      getSystemInfoSync: vi.fn(() => ({ platform: "android", windowHeight: 844 })),
     };
   });
 
-  it("keeps NumberKeyboard mounted on focus (zero pre-collapse bounce) and toggles via CSS on keyboardheightchange", async () => {
+  it("renders meta-row above category-area and amount-area with adjust-position=false and zero motion hacks", async () => {
     const wrapper = mount(TransactionEditor, {
       props: {
         visible: true,
@@ -69,41 +61,20 @@ describe("TransactionEditor.vue keyboard-aligned remark bar", () => {
       global: { stubs: globalStubs },
     });
 
+    const html = wrapper.html();
+    expect(html.indexOf("meta-row")).toBeLessThan(html.indexOf("category-area"));
+    expect(html.indexOf("category-area")).toBeLessThan(html.indexOf("amount-area"));
+
     const input = wrapper.find("input.remark-native-input");
     expect(input.exists()).toBe(true);
     expect(input.attributes("adjust-position")).toBe("false");
-    expect(wrapper.find(".remark-done-btn").exists()).toBe(false);
-    expect(wrapper.find(".kb-panel").classes()).not.toContain("is-hidden");
 
-    // 聚焦瞬间不提前隐藏数字键盘，避免“先下塌再上顶”的回弹卡顿
     await input.trigger("focus");
-    expect(wrapper.find(".kb-panel").classes()).not.toContain("is-hidden");
+    expect(wrapper.find(".remark-field").classes()).toContain("is-focused");
 
-    // Android App 软键盘真正弹起：CSS 瞬切隐藏数字键盘，且不渲染多余 spacer（0px）
-    kbListener?.({ height: 310 });
-    await flushPromises();
-    expect(wrapper.find(".kb-panel").classes()).toContain("is-hidden");
-    expect(wrapper.find(".kb-stub").exists()).toBe(true); // 仍常驻 DOM，无卸载重建开销
-    expect(wrapper.find(".keyboard-spacer").exists()).toBe(false);
-
-    // iOS App 不缩视口：补齐精确键盘高度 310px
-    (globalThis as any).uni.getSystemInfoSync = vi.fn(() => ({
-      platform: "ios",
-      windowHeight: 844,
-    }));
-    kbListener?.({ height: 310 });
-    await flushPromises();
-    expect(wrapper.find(".keyboard-spacer").attributes("style")).toContain(
-      "height: 310px",
-    );
-
-    // 键盘确认键：通知收起系统键盘；键盘真正收起回调后恢复数字键盘
     await input.trigger("confirm");
     expect((globalThis as any).uni.hideKeyboard).toHaveBeenCalled();
-    kbListener?.({ height: 0 });
-    await flushPromises();
-    expect(wrapper.find(".kb-panel").classes()).not.toContain("is-hidden");
-    expect(wrapper.find(".keyboard-spacer").exists()).toBe(false);
+    expect(wrapper.find(".remark-field").classes()).not.toContain("is-focused");
   });
 
   it("allows one-tap clear on existing remark", async () => {

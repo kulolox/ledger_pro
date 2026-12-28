@@ -9,7 +9,7 @@
       @update:model-value="$emit('close')"
       @close="$emit('close')"
     >
-      <view class="editor" :class="{ 'is-remark-editing': isRemarkFocused }">
+      <view class="editor">
         <view class="sheet-grabber" />
 
         <view class="editor-header">
@@ -33,17 +33,7 @@
           </view>
         </view>
 
-        <view class="category-area" @click="finishRemarkEdit">
-          <CategorySlider
-            v-model="selectedCategory"
-            :categories="currentCategories"
-          />
-        </view>
-
-        <view class="amount-area" @click="finishRemarkEdit">
-          <text class="amount-number">{{ rawInput || "0" }}</text>
-        </view>
-
+        <!-- 日期与备注置于分类与金额上方（距屏底 > 400dp），任何输入法弹起都不会遮挡，彻底零位移、零动效卡顿 -->
         <view class="meta-row">
           <view class="meta-btn" @click="openDatePicker">
             <wd-icon name="calendar" size="28rpx" color="var(--color-primary)" />
@@ -80,17 +70,20 @@
           </view>
         </view>
 
-        <!-- 保持数字键盘常驻 DOM：仅在真机软键盘实际弹起时用 display:none 瞬切，避免焦点瞬间先塌陷再上顶的回弹与 16 键重建卡顿 -->
-        <view class="kb-panel" :class="{ 'is-hidden': isSoftKeyboardOpen }">
-          <NumberKeyboard
-            @keyPress="onKeyPress"
-            @keyLongPress="onKeyLongPress"
+        <view class="category-area" @click="finishRemarkEdit">
+          <CategorySlider
+            v-model="selectedCategory"
+            :categories="currentCategories"
           />
         </view>
-        <view
-          v-if="kbSpacerPx > 0"
-          class="keyboard-spacer"
-          :style="keyboardSpacerStyle"
+
+        <view class="amount-area" @click="finishRemarkEdit">
+          <text class="amount-number">{{ rawInput || "0" }}</text>
+        </view>
+
+        <NumberKeyboard
+          @keyPress="onKeyPress"
+          @keyLongPress="onKeyLongPress"
         />
       </view>
     </wd-popup>
@@ -116,7 +109,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch, onMounted, onBeforeUnmount } from "vue";
+import { ref, computed, watch } from "vue";
 import NumberKeyboard from "@/components/NumberKeyboard.vue";
 import CategorySlider from "@/components/CategorySlider.vue";
 import { useTransactions } from "@/stores/transactionStore";
@@ -169,8 +162,6 @@ const expressionParts = ref<string[]>([]);
 const selectedCategory = ref("");
 const remark = ref("");
 const isRemarkFocused = ref(false);
-const isSoftKeyboardOpen = ref(false);
-const kbSpacerPx = ref(0);
 const transTimestamp = ref(Date.now());
 const transDate = computed(() => timestampToDateStr(transTimestamp.value));
 const showDatePicker = ref(false);
@@ -178,28 +169,6 @@ const showDatePicker = ref(false);
 const currentCategories = computed(() =>
   (categories.value[currentType.value] || []).filter((c) => c.visible !== 0),
 );
-
-const keyboardSpacerStyle = computed(() => ({
-  height: `${kbSpacerPx.value}px`,
-}));
-
-function isAndroidApp(): boolean {
-  try {
-    if (typeof uni !== "undefined" && typeof uni.getSystemInfoSync === "function") {
-      const info = uni.getSystemInfoSync();
-      const platform = String(info?.platform || info?.osName || "").toLowerCase();
-      if (platform === "android") return true;
-    }
-    // #ifdef APP-PLUS
-    if (typeof plus !== "undefined" && plus.os?.name === "Android") {
-      return true;
-    }
-    // #endif
-  } catch {
-    // ignore
-  }
-  return false;
-}
 
 function hideSoftKeyboard() {
   try {
@@ -211,55 +180,16 @@ function hideSoftKeyboard() {
   }
 }
 
-/**
- * 仅在系统软键盘真实弹起/收起（onKeyboardHeightChange）时瞬切自定义数字键盘：
- * - 不在 focus 瞬间提前销毁键盘，消除“先往下塌 256px 再往上弹 310px”的剧烈回弹与 16 键重建卡顿；
- * - Android App（adjustResize）底部占位固定 0px；iOS / 非 adjustResize 平台按实际键盘高度补齐。
- */
-const handleKeyboardHeightChange = (res: { height: number }) => {
-  const h = Number(res?.height || 0);
-  if (h > 0) {
-    if (!props.visible) return;
-    isSoftKeyboardOpen.value = true;
-    isRemarkFocused.value = true;
-    kbSpacerPx.value = isAndroidApp() ? 0 : Math.round(h);
-  } else {
-    isSoftKeyboardOpen.value = false;
-    kbSpacerPx.value = 0;
-    isRemarkFocused.value = false;
-  }
-};
-
-const handleVisualViewportResize = () => {
-  if (!props.visible) return;
-  if (typeof window === "undefined" || !window.visualViewport) return;
-  const vvHeight = window.visualViewport.height;
-  const layoutHeight = window.innerHeight || 0;
-  const kbHeight = Math.max(0, Math.round(layoutHeight - vvHeight));
-  if (kbHeight > 80) {
-    isSoftKeyboardOpen.value = true;
-    kbSpacerPx.value = kbHeight;
-  } else if (kbHeight < 40) {
-    isSoftKeyboardOpen.value = false;
-    kbSpacerPx.value = 0;
-  }
-};
-
 function onRemarkFocus() {
   isRemarkFocused.value = true;
 }
 
 function onRemarkBlur() {
   isRemarkFocused.value = false;
-  if (!isSoftKeyboardOpen.value) {
-    kbSpacerPx.value = 0;
-  }
 }
 
 function finishRemarkEdit() {
-  if (!isRemarkFocused.value && !isSoftKeyboardOpen.value && kbSpacerPx.value === 0) {
-    return;
-  }
+  if (!isRemarkFocused.value) return;
   isRemarkFocused.value = false;
   hideSoftKeyboard();
 }
@@ -272,41 +202,6 @@ function openDatePicker() {
 function clearRemark() {
   remark.value = "";
 }
-
-onMounted(() => {
-  try {
-    if (
-      typeof uni !== "undefined" &&
-      typeof uni.onKeyboardHeightChange === "function"
-    ) {
-      uni.onKeyboardHeightChange(handleKeyboardHeightChange);
-    }
-  } catch {
-    // ignore
-  }
-  if (typeof window !== "undefined" && window.visualViewport) {
-    window.visualViewport.addEventListener("resize", handleVisualViewportResize);
-  }
-});
-
-onBeforeUnmount(() => {
-  try {
-    if (
-      typeof uni !== "undefined" &&
-      typeof uni.offKeyboardHeightChange === "function"
-    ) {
-      uni.offKeyboardHeightChange(handleKeyboardHeightChange);
-    }
-  } catch {
-    // ignore
-  }
-  if (typeof window !== "undefined" && window.visualViewport) {
-    window.visualViewport.removeEventListener(
-      "resize",
-      handleVisualViewportResize,
-    );
-  }
-});
 
 const rawInput = computed(() => {
   if (!inputBuffer.value && expressionParts.value.length === 0) return "";
@@ -582,8 +477,6 @@ watch(
   () => props.visible,
   (val) => {
     isRemarkFocused.value = false;
-    isSoftKeyboardOpen.value = false;
-    kbSpacerPx.value = 0;
     if (val) {
       resetInput();
       showDatePicker.value = false;
@@ -706,9 +599,9 @@ watch(
   display: flex;
   align-items: baseline;
   justify-content: flex-end;
-  margin: 0 32rpx;
-  padding: 8rpx 8rpx 16rpx;
-  min-height: 92rpx;
+  margin: 0 32rpx 8rpx;
+  padding: 6rpx 8rpx 14rpx;
+  min-height: 86rpx;
   gap: 10rpx;
   border-bottom: 1rpx solid var(--border-subtle);
 
@@ -734,7 +627,7 @@ watch(
   display: flex;
   align-items: center;
   gap: 16rpx;
-  padding: 20rpx 32rpx 16rpx;
+  padding: 4rpx 32rpx 14rpx;
 
   .meta-btn {
     display: flex;
@@ -805,17 +698,6 @@ watch(
       margin-right: -6rpx;
     }
   }
-}
-
-.kb-panel {
-  &.is-hidden {
-    display: none;
-  }
-}
-
-.keyboard-spacer {
-  width: 100%;
-  background: var(--bg-secondary);
 }
 
 :deep(.save-action-sheet) {
