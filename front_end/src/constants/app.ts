@@ -12,8 +12,8 @@ export interface AppRuntimeInfo {
 /**
  * 默认基准版本（非 App 预览或未就绪时降级使用）
  */
-export const APP_VERSION = "1.0.9";
-export const APP_VERSION_CODE = 109;
+export const APP_VERSION = "1.0.10";
+export const APP_VERSION_CODE = 110;
 
 function getFallbackRuntimeInfo(): AppRuntimeInfo {
   return {
